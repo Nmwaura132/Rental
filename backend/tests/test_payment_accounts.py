@@ -196,21 +196,21 @@ class TestWhereTenantsArePointed:
         )
         assert pay_to(unit) == ("899790", "623943#A1")
 
-    def test_a_till_is_paid_without_an_account(self, landlord, unit):
+    def test_a_till_is_paid_without_an_account(self, landlord, tenancy):
         PaymentAccount.objects.create(owner=landlord, kind=PaymentAccount.Kind.TILL, number="123456")
-        assert how_to_pay(unit) == "Pay via M-Pesa Till 123456."
+        assert how_to_pay(tenancy) == "Pay via M-Pesa Till 123456."
 
     def test_without_one_the_platform_paybill_is_named(self, unit, settings):
         settings.RENT_PAYBILL = "174379"
         settings.RENT_ACCOUNT_PREFIX = ""
         assert pay_to(unit) == ("174379", unit.payment_code)
 
-    def test_a_landlords_own_paybill_switches_prompts_off(self, landlord, unit, settings):
+    def test_a_landlords_own_paybill_switches_prompts_off(self, landlord, tenancy, settings):
         # The prompt goes through the platform's shortcode, so it would pay the
         # platform, not the landlord.
         settings.STK_PUSH_ENABLED = True
         _kcb(landlord)
-        assert prompts_allowed(unit) is False
+        assert prompts_allowed(tenancy) is False
 
     def test_a_prompt_is_refused_for_that_landlords_tenant(self, landlord, tenant, invoice, settings):
         settings.STK_PUSH_ENABLED = True
@@ -372,3 +372,132 @@ class TestKCBsOwnSample:
     def test_its_amount_is_kept(self, db):
         self._send()
         assert BankPaymentNotification.objects.get().amount == Decimal("100.00")
+
+
+def _till_payment(ref, amount="15000.00", till="8154415", trans_id="TILL001"):
+    """A notification in the shape KCB's IPN - Till specification gives."""
+    return {
+        "header": {
+            "messageID": "msg-1",
+            "originatorConversationID": "conv-1",
+            "channelCode": "202",
+            "timeStamp": "20261020120000",
+        },
+        "requestPayload": {
+            "primaryData": {"businessKey": till, "businessKeyType": "BillerID"},
+            "additionalData": {
+                "notificationData": {
+                    "businessKey": ref,
+                    "businessKeyType": "BillReferenceNumber",
+                    "debitMSISDN": "254711000000",
+                    "transactionAmt": amount,
+                    "transactionDate": "20261020",
+                    "transactionID": trans_id,
+                    "firstName": "Achieng",
+                    "middleName": "",
+                    "lastName": "Otieno",
+                    "currency": "KES",
+                    "narration": "Rent",
+                    "transactionType": "vooma",
+                    "balance": "0.00",
+                }
+            },
+        },
+    }
+
+
+class TestMoneyOnAKCBTill:
+    def test_it_is_recorded_against_the_tenant(self, landlord, invoice):
+        _kcb(landlord, number="8154415")
+        _notify(_till_payment("A1"))
+        assert Payment.objects.filter(invoice=invoice, bank_reference="TILL001").exists()
+
+    def test_kcb_is_answered_in_the_till_format(self, landlord, invoice):
+        _kcb(landlord, number="8154415")
+        assert _notify(_till_payment("A1")).data == {
+            "header": {
+                "messageID": "msg-1", "originatorConversationID": "conv-1",
+                "statusCode": "0", "statusMessage": "Notification received",
+            },
+            "responsePayload": {"transactionInfo": {"transactionId": "TILL001"}},
+        }
+
+    def test_the_payers_name_is_kept_whole(self, landlord, invoice):
+        _kcb(landlord, number="8154415")
+        _notify(_till_payment("rent oct"))
+        assert BankPaymentNotification.objects.get().payer_name == "Achieng Otieno"
+
+    def test_kcbs_time_is_read_as_nairobi_time(self, landlord, invoice):
+        _kcb(landlord, number="8154415")
+        _notify(_till_payment("rent oct"))
+        assert BankPaymentNotification.objects.get().credited_at.isoformat() == "2026-10-20T09:00:00+00:00"
+
+    def test_a_forged_one_is_refused(self, landlord, invoice):
+        _kcb(landlord, number="8154415")
+        assert _notify(_till_payment("A1"), key=IMPOSTOR_KEY).status_code == 403
+
+    def test_it_never_pays_another_landlords_bill(self, landlord, other_landlord, invoice):
+        _kcb(other_landlord, number="8154415")
+        _notify(_till_payment(invoice.invoice_number))
+        assert not Payment.objects.filter(invoice=invoice).exists()
+
+    def test_a_resent_one_is_recorded_once(self, landlord, invoice):
+        _kcb(landlord, number="8154415")
+        _notify(_till_payment("A1", amount="100.00"))
+        _notify(_till_payment("A1", amount="100.00"))
+        assert Payment.objects.filter(bank_reference="TILL001").count() == 1
+
+
+class TestKCBsTillSample:
+    """The sample from KCB's IPN - Till specification."""
+
+    SAMPLE = {
+        "header": {
+            "messageID": "uniqueMessageId", "originatorConversationID": "",
+            "channelCode": "202", "timeStamp": "20201117101010",
+        },
+        "requestPayload": {
+            "primaryData": {"businessKey": "000000", "businessKeyType": "queryBiller"},
+            "additionalData": {
+                "notificationData": {
+                    "businessKey": "P-INV-001", "businessKeyType": "BillReferenceNumber",
+                    "debitMSISDN": "254722520441", "transactionAmt": "100.00",
+                    "transactionDate": "20201102", "transactionID": "FT235373",
+                    "firstName": "James", "middleName": "Jay", "lastName": "Armstrong",
+                    "currency": "KES", "narration": "ticket payment",
+                    "transactionType": "vooma", "balance": "0.00",
+                }
+            },
+        },
+    }
+
+    def test_it_is_acknowledged(self, db):
+        assert _notify(self.SAMPLE).data["header"]["statusCode"] == "0"
+
+    def test_its_amount_is_kept(self, db):
+        _notify(self.SAMPLE)
+        assert BankPaymentNotification.objects.get().amount == Decimal("100.00")
+
+
+class TestKCBsSeveralKeys:
+    """KCB sent more than one public key; a message signed with any is KCB's."""
+
+    SECOND_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    @pytest.fixture(autouse=True)
+    def both_keys(self, settings):
+        settings.KCB_IPN_PUBLIC_KEY = "\n".join(
+            key.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ).decode()
+            for key in (KCB_KEY, self.SECOND_KEY)
+        )
+
+    def test_the_second_key_is_accepted(self, db):
+        assert _notify(_till_payment("A1"), key=self.SECOND_KEY).status_code == 200
+
+    def test_the_first_key_still_is(self, db):
+        assert _notify(_till_payment("A1")).status_code == 200
+
+    def test_a_key_kcb_did_not_send_is_refused(self, db):
+        assert _notify(_till_payment("A1"), key=IMPOSTOR_KEY).status_code == 403

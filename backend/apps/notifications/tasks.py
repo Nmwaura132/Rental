@@ -256,7 +256,7 @@ def send_rent_reminders():
         send_sms.delay(
             tenant.id,
             f"Dear {tenant.first_name}, your rent of KES {owed:,.0f} for {where} "
-            f"{when}.{others} {how_to_pay(unit)}",
+            f"{when}.{others} {how_to_pay(tenancy)}",
         )
 
 

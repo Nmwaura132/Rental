@@ -124,10 +124,11 @@ class _LandlordHome extends StatelessWidget {
     final overdueCount = (data['overdue_invoices'] as num?)?.toInt() ?? 0;
     final total = (data['total_units'] as num?)?.toInt() ?? 0;
     final occupied = (data['occupied_units'] as num?)?.toInt() ?? 0;
-    // Nothing billed yet this month is not the same as nothing collected.
-    final share = expected > 0 ? (collected / expected).clamp(0.0, 1.0) : null;
-    final month = DateFormat('MMMM').format(DateTime.now());
     final muted = KasaFont.sans(fontSize: 14, color: cs.kasaTextSub);
+    final months = (data['collected_months'] as List?)?.cast<Map<String, dynamic>>() ??
+        [
+          {'month': DateTime.now().toIso8601String(), 'expected': expected, 'collected': collected},
+        ];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -138,30 +139,7 @@ class _LandlordHome extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(children: [
-                Expanded(child: Text('Collected \u00b7 $month', style: muted)),
-                if (share != null) Text('${(share * 100).round()}%', style: muted),
-              ]),
-              const SizedBox(height: 16),
-              Text(formatCurrency(collected), style: KasaType.moneyXl.copyWith(color: cs.onSurface)),
-              const SizedBox(height: 4),
-              Text(
-                expected > 0
-                    ? 'of ${formatCurrency(expected)} expected'
-                    : 'No bills raised yet this month',
-                style: muted,
-              ),
-              const SizedBox(height: 16),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(KasaRadius.pill),
-                child: LinearProgressIndicator(
-                  value: share ?? 0,
-                  minHeight: 8,
-                  backgroundColor: cs.kasaElev,
-                  color: cs.statusPaid,
-                  semanticsLabel: 'Share of this month collected',
-                ),
-              ),
+              _CollectedPager(months: months),
               const SizedBox(height: 16),
               Divider(height: 1, color: cs.kasaStroke),
               const SizedBox(height: 16),
@@ -217,6 +195,113 @@ class _LandlordHome extends StatelessWidget {
         ),
       ],
     );
+  }
+}
+
+/// What came in against each month's bills, newest first: swipe back a month
+/// at a time, and at the end, See more opens the full statement.
+///
+/// WHY a few months and not all: Home answers "how is this month going, and
+/// how did the last ones go". Every month, house by house, is the statement.
+class _CollectedPager extends StatefulWidget {
+  const _CollectedPager({required this.months});
+  final List<Map<String, dynamic>> months;
+
+  @override
+  State<_CollectedPager> createState() => _CollectedPagerState();
+}
+
+class _CollectedPagerState extends State<_CollectedPager> {
+  final _pages = PageController();
+  int _page = 0;
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final muted = KasaFont.sans(fontSize: 14, color: cs.kasaTextSub);
+    final count = widget.months.length + 1;
+    // Grows with the reader's text size so large text is never clipped.
+    final height = MediaQuery.textScalerOf(context).scale(150);
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      SizedBox(
+        height: height,
+        child: PageView.builder(
+          controller: _pages,
+          itemCount: count,
+          onPageChanged: (i) => setState(() => _page = i),
+          itemBuilder: (context, i) {
+            if (i == widget.months.length) {
+              return Center(
+                child: KasaButton(
+                  label: 'See more months',
+                  variant: KasaButtonVariant.secondary,
+                  fullWidth: false,
+                  onTap: () => context.push('/statement'),
+                ),
+              );
+            }
+            final m = widget.months[i];
+            final expected = toDouble(m['expected']);
+            final collected = toDouble(m['collected']);
+            // Nothing billed yet is not the same as nothing collected.
+            final share = expected > 0 ? (collected / expected).clamp(0.0, 1.0) : null;
+            final month = DateFormat('MMMM').format(DateTime.tryParse('${m['month']}') ?? DateTime.now());
+            return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Row(children: [
+                Expanded(child: Text('Collected · $month', style: muted)),
+                if (share != null) Text('${(share * 100).round()}%', style: muted),
+              ]),
+              const SizedBox(height: 12),
+              // One line however large the text, so the pages stay one height.
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(formatCurrency(collected), style: KasaType.moneyXl.copyWith(color: cs.onSurface)),
+              ),
+              const SizedBox(height: 4),
+              Text(expected > 0 ? 'of ${formatCurrency(expected)} expected' : 'No bills raised for $month',
+                  style: muted),
+              const Spacer(),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(KasaRadius.pill),
+                child: LinearProgressIndicator(
+                  value: share ?? 0,
+                  minHeight: 8,
+                  backgroundColor: cs.kasaElev,
+                  color: cs.statusPaid,
+                  semanticsLabel: 'Share of $month collected',
+                ),
+              ),
+            ]);
+          },
+        ),
+      ),
+      const SizedBox(height: 12),
+      // Which page this is, so the landlord can see there is more to swipe.
+      Semantics(
+        label: _page == widget.months.length ? 'See more' : 'Month ${_page + 1} of ${widget.months.length}',
+        child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          for (var i = 0; i < count; i++)
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              margin: const EdgeInsets.symmetric(horizontal: 3),
+              width: i == _page ? 16 : 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: i == _page ? cs.primary : cs.kasaStroke,
+                borderRadius: BorderRadius.circular(KasaRadius.pill),
+              ),
+            ),
+        ]),
+      ),
+    ]);
   }
 }
 

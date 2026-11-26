@@ -31,6 +31,8 @@ Map<String, dynamic> _occupied({
   bool owner = true,
   String? leavingOn,
   double balance = 6600,
+  List<Map<String, dynamic>> credits = const [],
+  List<Map<String, dynamic>>? payments,
 }) =>
     {
       'unit': _unit,
@@ -49,6 +51,7 @@ Map<String, dynamic> _occupied({
           'deposit_paid': true,
           'balance': balance.toStringAsFixed(2),
           'overdue': balance > 0,
+          'credits': credits,
         },
       },
       'tenant': {
@@ -60,7 +63,7 @@ Map<String, dynamic> _occupied({
         'next_of_kin_phone': '+254700111222',
         if (owner) ...{'kra_pin': '', 'national_id': '12345678'},
       },
-      'payments': owner
+      'payments': payments ?? (owner
           ? [
               {
                 'id': 1,
@@ -73,7 +76,7 @@ Map<String, dynamic> _occupied({
                 'invoice_number': 'INV-202608-AAAAAA',
               },
             ]
-          : [],
+          : []),
       'maintenance': [
         {
           'id': 1,
@@ -184,6 +187,7 @@ void main() {
 
     testWidgets('warns when the tenant has no KRA PIN on file', (tester) async {
       await _pump(tester, _occupied());
+      await tester.scrollUntilVisible(find.text('KRA PIN'), 300);
       expect(find.text('KRA PIN'), findsOneWidget);
       expect(find.text('Not on file'), findsOneWidget);
     });
@@ -201,9 +205,29 @@ void main() {
       expect(find.text('Record payment'), findsOneWidget);
     });
 
-    testWidgets('does not offer it when nothing is owed', (tester) async {
+    testWidgets('offers it when nothing is owed, for rent paid ahead', (tester) async {
       await _pump(tester, _occupied(balance: 0));
-      expect(find.text('Record payment'), findsNothing);
+      expect(find.text('Record payment'), findsOneWidget);
+    });
+
+    testWidgets('says where the tenant pays', (tester) async {
+      await _pump(tester, _occupied());
+      expect(find.text('Where they pay'), findsOneWidget);
+    });
+
+    testWidgets('shows money paid ahead, waiting for the next bill', (tester) async {
+      await _pump(tester, _occupied(credits: [
+        {'id': 1, 'amount': '25500.00', 'method': 'bank', 'bank_name': 'Pesalink', 'bank_reference': 'PL123', 'correctable': true},
+      ]));
+      expect(find.text('Pesalink · PL123 · Tap to fix'), findsOneWidget);
+    });
+
+    testWidgets('names Pesalink on a payment made through it', (tester) async {
+      await _pump(tester, _occupied(payments: [
+        {'id': 1, 'amount': '25500.00', 'method': 'bank', 'method_display': 'Bank Transfer', 'bank_name': 'Pesalink',
+         'bank_reference': 'PL123', 'paid_at': '2026-11-20T10:00:00Z', 'period_start': '2026-12-01'},
+      ]));
+      expect(find.text('Pesalink · PL123'), findsOneWidget);
     });
   });
 

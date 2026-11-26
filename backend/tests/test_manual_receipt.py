@@ -78,7 +78,7 @@ class TestTheReceipt:
 
     def test_a_bank_payment_quotes_its_reference(self, landlord, invoice, texts):
         _record(landlord, invoice, "5000", method="bank", bank_reference="FT123")
-        assert "Bank ref: FT123" in texts[0][1]
+        assert "Ref: FT123" in texts[0][1]
 
     def test_it_uses_only_plain_sms_characters(self, landlord, invoice, texts):
         _mpesa(landlord, invoice, "5000")

@@ -593,7 +593,7 @@ def bill_text(tenancy, invoice) -> str:
     switches the whole SMS to a set with 70 characters per part instead of 153,
     tripling what every bill costs.
     """
-    from .services import pay_to
+    from .services import pay_lines
 
     unit = tenancy.unit
     lines = [f"Hi {tenancy.tenant.first_name},", f"{unit.property.name} {unit.unit_number}",
@@ -616,7 +616,4 @@ def bill_text(tenancy, invoice) -> str:
         lines.append(f"To pay: KES {_amount(invoice.balance)}")
     lines.append(f"Pay by: {invoice.due_date.day} {invoice.due_date:%b %Y}")
 
-    number, account = pay_to(unit)
-    lines += ["", f"M-Pesa Paybill: {number}", f"Account: {account}"] if account else [
-        "", f"M-Pesa Till: {number}"]
-    return "\n".join(lines)
+    return "\n".join(lines + ["", *pay_lines(tenancy)])

@@ -79,7 +79,7 @@ def mobile_account(owner):
     return None
 
 
-def pay_to(unit) -> tuple[str, str]:
+def pay_to(unit, tenancy=None) -> tuple[str, str]:
     """The paybill (or till) and account number a tenant pays this unit's rent
     to. A till has no account number, so it comes back empty.
 
@@ -93,7 +93,11 @@ def pay_to(unit) -> tuple[str, str]:
 
     from .models import PaymentAccount
 
-    account = mobile_account(unit.property.owner_id)
+    chosen = tenancy.pay_account if tenancy is not None else None
+    if chosen is not None and chosen.kind in PaymentAccount.MOBILE_KINDS:
+        account = chosen
+    else:
+        account = mobile_account(unit.property.owner_id)
     if account is not None:
         if account.kind == PaymentAccount.Kind.TILL:
             return account.number, ""
@@ -107,23 +111,29 @@ def receipt_text(parts: list, credit=None) -> str:
     """The receipt for a payment the landlord recorded, which may have cleared
     more than one bill: one item per line, like the bill, and only plain SMS
     characters (see bill_text)."""
-    first = parts[0]
-    tenancy = first.invoice.tenancy
+    # A payment made before its bill exists is all credit, with no parts.
+    if parts:
+        first = parts[0]
+        tenancy, method, paid_at = first.invoice.tenancy, first.method, first.paid_at
+        fields = {"mpesa_receipt_number": first.mpesa_receipt_number,
+                  "bank_name": first.bank_name, "bank_reference": first.bank_reference}
+    else:
+        tenancy, method, paid_at, fields = credit.tenancy, credit.method, credit.paid_at, credit.source_fields
     unit = tenancy.unit
     total = sum((part.amount for part in parts), credit.amount if credit else Decimal("0"))
     how = {
-        Payment.Method.MPESA: f"M-Pesa: {first.mpesa_receipt_number}",
-        Payment.Method.BANK: f"Bank ref: {first.bank_reference}",
-        Payment.Method.CASH: "Paid by: Cash",
-    }[first.method]
-    paid_on = timezone.localtime(first.paid_at)
+        Payment.Method.MPESA: [f"M-Pesa: {fields.get('mpesa_receipt_number')}"],
+        Payment.Method.BANK: [f"Paid by: {fields.get('bank_name') or 'Bank'}", f"Ref: {fields.get('bank_reference')}"],
+        Payment.Method.CASH: ["Paid by: Cash"],
+    }[method]
+    paid_on = timezone.localtime(paid_at)
     lines = [
         f"Hi {tenancy.tenant.first_name},",
         "Payment received. Thank you.",
         "",
         f"{unit.property.name} {unit.unit_number}",
         f"Amount: KES {total:,.0f}",
-        how,
+        *how,
         f"Confirmed: {paid_on.day} {paid_on:%b}",
         "",
     ]
@@ -136,15 +146,42 @@ def receipt_text(parts: list, credit=None) -> str:
     return "\n".join(lines)
 
 
-def how_to_pay(unit) -> str:
-    number, account = pay_to(unit)
+def pay_bank(tenancy):
+    """The bank account this tenant has been set to pay into, or None when
+    they pay the usual paybill."""
+    from .models import PaymentAccount
+
+    account = tenancy.pay_account
+    return account if account is not None and account.kind == PaymentAccount.Kind.BANK else None
+
+
+def pay_lines(tenancy) -> list[str]:
+    """How to pay, one item per line, for the bill SMS."""
+    bank = pay_bank(tenancy)
+    if bank is not None:
+        return [
+            f"Bank: {bank.bank_name}",
+            f"Account name: {bank.account_name}",
+            f"Account no: {bank.account_number}",
+            f"Reference: {tenancy.unit.unit_number}",
+        ]
+    number, account = pay_to(tenancy.unit, tenancy)
+    return [f"M-Pesa Paybill: {number}", f"Account: {account}"] if account else [f"M-Pesa Till: {number}"]
+
+
+def how_to_pay(tenancy) -> str:
+    bank = pay_bank(tenancy)
+    if bank is not None:
+        return (f"Pay to {bank.bank_name} account {bank.account_number} ({bank.account_name}), "
+                f"ref {tenancy.unit.unit_number}.")
+    number, account = pay_to(tenancy.unit, tenancy)
     if not account:
         return f"Pay via M-Pesa Till {number}."
     return f"Pay via M-Pesa Paybill {number}, Acc: {account}."
 
 
-def prompts_allowed(unit) -> bool:
-    """Whether a tenant of this unit can be sent an M-Pesa prompt.
+def prompts_allowed(tenancy) -> bool:
+    """Whether this tenant can be sent an M-Pesa prompt.
 
     WHY not when the landlord has a paybill of their own: the prompt is sent
     through the platform's shortcode, so it would pay the platform rather than
@@ -152,7 +189,11 @@ def prompts_allowed(unit) -> bool:
     """
     from django.conf import settings
 
-    return settings.STK_PUSH_ENABLED and mobile_account(unit.property.owner_id) is None
+    return (
+        settings.STK_PUSH_ENABLED
+        and tenancy.pay_account_id is None
+        and mobile_account(tenancy.unit.property.owner_id) is None
+    )
 
 
 def create_move_in_invoice(tenancy):
@@ -315,6 +356,7 @@ def allocate_payment(
             paid_at=paid_at,
             source_fields=payment_fields or {},
             first_payment=parts[0] if parts else None,
+            recorded_by=recorded_by,
         )
     return parts, credit, True
 
@@ -356,7 +398,7 @@ def apply_credit(tenancy) -> list:
                 payment, _ = apply_confirmed_payment(
                     invoice_id=bill.pk, method=credit.method, amount=take,
                     idempotency_key=credit.idempotency_key, paid_at=credit.paid_at,
-                    payment_fields=credit.source_fields,
+                    payment_fields=credit.source_fields, recorded_by=credit.recorded_by,
                 )
                 credit.first_payment = payment
             else:
@@ -367,6 +409,7 @@ def apply_credit(tenancy) -> list:
                         **_without_receipt(credit.source_fields),
                         "carried_from": credit.first_payment,
                     },
+                    recorded_by=credit.recorded_by,
                 )
             credit.remaining -= take
             applied.append(payment)
@@ -380,3 +423,54 @@ def credit_remaining(tenancy) -> Decimal:
     from .models import TenancyCredit
 
     return TenancyCredit.objects.filter(tenancy=tenancy).aggregate(s=Sum("remaining"))["s"] or Decimal("0")
+
+
+PAID_BY_FIELDS = ("mpesa_receipt_number", "bank_name", "bank_account", "bank_reference", "bank_branch")
+
+
+def paid_by_fields(method: str, data: dict) -> dict:
+    """The method-specific fields a hand-entered payment carries, cleaned, with
+    the ones that don't belong to `method` blanked."""
+    fields = dict.fromkeys(PAID_BY_FIELDS)
+    if method == Payment.Method.MPESA:
+        fields["mpesa_receipt_number"] = str(data.get("mpesa_receipt_number") or "").strip().upper() or None
+    elif method == Payment.Method.BANK:
+        for key in ("bank_name", "bank_account", "bank_reference", "bank_branch"):
+            fields[key] = str(data.get(key) or "").strip() or None
+        if fields["bank_reference"]:
+            fields["bank_reference"] = fields["bank_reference"].upper()
+    return fields
+
+
+@transaction.atomic
+def correct_payment(*, user, method: str, fields: dict, payment=None, credit=None):
+    """Change how a hand-entered payment was made, keeping a record of the
+    change. Never the amount, the bill or the date.
+
+    WHY `.update()` and not save(): a confirmed payment refuses to save, which
+    is what keeps money records from being edited by accident. This is the one
+    deliberate way round it, and the PaymentCorrection row is its trail.
+
+    One transfer can be split over several bills and leftover credit, so every
+    piece of it changes together; the M-Pesa code stays on the first piece only.
+    """
+    from .models import PaymentCorrection, TenancyCredit
+
+    receipt_only = {"mpesa_receipt_number": fields["mpesa_receipt_number"]}
+    rest = {k: v for k, v in fields.items() if k not in _RECEIPT_FIELDS}
+
+    if payment is not None:
+        before = {"method": payment.method, **{k: getattr(payment, k) for k in PAID_BY_FIELDS}}
+        Payment.objects.filter(pk=payment.pk).update(method=method, **fields)
+        Payment.objects.filter(carried_from=payment).update(method=method, **rest)
+        leftovers = TenancyCredit.objects.filter(first_payment=payment)
+        source = {k: v for k, v in rest.items() if v}
+    else:
+        before = {"method": credit.method, **{k: credit.source_fields.get(k) for k in PAID_BY_FIELDS}}
+        leftovers = TenancyCredit.objects.filter(pk=credit.pk)
+        source = {k: v for k, v in {**rest, **receipt_only}.items() if v}
+    leftovers.update(method=method, source_fields=source)
+    return PaymentCorrection.objects.create(
+        payment=payment, credit=credit, changed_by=user,
+        before=before, after={"method": method, **fields},
+    )

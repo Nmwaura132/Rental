@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.db import transaction
 from .models import PaymentAccount, Invoice, Payment, InvoiceLineItem
-from .services import pay_to
+from .services import pay_bank, pay_to
 
 
 class PaymentSerializer(serializers.ModelSerializer):
@@ -13,6 +13,9 @@ class PaymentSerializer(serializers.ModelSerializer):
     property_name = serializers.CharField(source="invoice.tenancy.unit.property.name", read_only=True)
     invoice_number = serializers.CharField(source="invoice.invoice_number", read_only=True)
     period_start = serializers.DateField(source="invoice.period_start", read_only=True)
+    # Only what the landlord typed in can be corrected; what arrived from
+    # M-Pesa or the bank by itself cannot.
+    correctable = serializers.SerializerMethodField()
 
     class Meta:
         model = Payment
@@ -25,9 +28,12 @@ class PaymentSerializer(serializers.ModelSerializer):
             # Bank transfer
             "bank_name", "bank_account", "bank_reference", "bank_branch",
             "etims_receipt_number",
-            "paid_at", "created_at",
+            "paid_at", "created_at", "correctable",
         ]
         read_only_fields = fields
+
+    def get_correctable(self, payment) -> bool:
+        return payment.recorded_by_id is not None and payment.method != Payment.Method.DEPOSIT
 
 
 class InvoiceLineItemSerializer(serializers.ModelSerializer):
@@ -62,6 +68,7 @@ class InvoiceSerializer(serializers.ModelSerializer):
     # unit number where the payment code belongs.
     mpesa_paybill = serializers.SerializerMethodField()
     pay_account = serializers.SerializerMethodField()
+    pay_bank = serializers.SerializerMethodField()
 
     class Meta:
         model = Invoice
@@ -70,16 +77,23 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "amount_due", "amount_paid", "balance", "due_date",
             "status", "period_start", "period_end", "notes",
             "payments", "line_items",
-            "mpesa_paybill", "pay_account",
+            "mpesa_paybill", "pay_account", "pay_bank",
             "created_at",
         ]
         read_only_fields = ["id", "invoice_number", "amount_paid", "status", "created_at"]
 
     def get_mpesa_paybill(self, invoice):
-        return pay_to(invoice.tenancy.unit)[0]
+        return pay_to(invoice.tenancy.unit, invoice.tenancy)[0]
 
     def get_pay_account(self, invoice):
-        return pay_to(invoice.tenancy.unit)[1]
+        return pay_to(invoice.tenancy.unit, invoice.tenancy)[1]
+
+    def get_pay_bank(self, invoice):
+        bank = pay_bank(invoice.tenancy)
+        if bank is None:
+            return None
+        return {"bank_name": bank.bank_name, "account_name": bank.account_name,
+                "account_number": bank.account_number, "reference": invoice.tenancy.unit.unit_number}
 
     def validate(self, attrs):
         if (

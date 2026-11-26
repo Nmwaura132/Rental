@@ -319,6 +319,12 @@ class TenancyCredit(models.Model):
     first_payment = models.ForeignKey(
         Payment, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
     )
+    # WHY: a payment entered by hand before its bill exists lives here until
+    # the bill is raised, and the Payment made then must still say who said
+    # the money arrived.
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -403,3 +409,30 @@ class PaymentAccount(models.Model):
 
     def __str__(self):
         return f"{self.get_kind_display()} {self.number or self.account_number} ({self.owner_id})"
+
+
+class PaymentCorrection(models.Model):
+    """A change to how a recorded payment was made: its method or reference.
+
+    WHY a record of each: a confirmed payment is otherwise unchangeable, so the
+    only honest way to fix "marked cash, was Pesalink" is to keep what it said
+    before, what it says now, and who changed it. The amount is never changed.
+    Points at the payment, or at credit not yet placed on a bill.
+    """
+
+    payment = models.ForeignKey(Payment, on_delete=models.PROTECT, null=True, blank=True, related_name="corrections")
+    credit = models.ForeignKey(TenancyCredit, on_delete=models.PROTECT, null=True, blank=True, related_name="corrections")
+    changed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    before = models.JSONField()
+    after = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "payment_corrections"
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(payment__isnull=False) | models.Q(credit__isnull=False),
+                name="correction_has_target",
+            ),
+        ]

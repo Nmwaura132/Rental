@@ -28,6 +28,7 @@ class TenancySerializer(serializers.ModelSerializer):
             "tenant_name", "tenant_phone", "unit_number", "property_name", "property_id",
             "tenancy_pdf_url",
             "notice_given_at", "notice_effective_date", "notice_reason", "notice_given_by",
+            "pay_account",
         ]
         # WHY read-only: notice is given through the give-notice action, which
         # fixes the effective date at the full notice period. Writable fields
@@ -36,6 +37,19 @@ class TenancySerializer(serializers.ModelSerializer):
             "id", "document_key", "tenancy_pdf_url", "created_at",
             "notice_given_at", "notice_effective_date", "notice_reason", "notice_given_by",
         ]
+
+    def validate_pay_account(self, account):
+        """Only one of this landlord's own paybills, tills or bank accounts.
+        Cash is not somewhere a tenant can be told to send money."""
+        from apps.payments.models import PaymentAccount
+
+        if account is None:
+            return None
+        unit = self.instance.unit if self.instance else None
+        owner_id = unit.property.owner_id if unit else self.context["request"].user.id
+        if account.owner_id != owner_id or account.kind == PaymentAccount.Kind.CASH:
+            raise serializers.ValidationError("Choose one of your own paybills or bank accounts.")
+        return account
 
     def get_tenancy_pdf_url(self, obj) -> str | None:
         if not obj.document_key:

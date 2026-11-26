@@ -21,6 +21,7 @@ class _Server implements HttpClientAdapter {
   _Server({this.refuseWith});
   final String? refuseWith;
   Map<String, dynamic>? sent;
+  String? path;
 
   @override
   void close({bool force = false}) {}
@@ -28,6 +29,7 @@ class _Server implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(RequestOptions o, Stream<List<int>>? s, Future<void>? c) async {
     sent = Map<String, dynamic>.from(o.data as Map);
+    path = o.path;
     final status = refuseWith == null ? 201 : 400;
     return ResponseBody.fromString(
       jsonEncode(refuseWith == null ? {'id': 1} : {'error': refuseWith}),
@@ -39,23 +41,41 @@ class _Server implements HttpClientAdapter {
   }
 }
 
-Widget _host(_Server server) {
+Widget _host(_Server server, [Widget? screen]) {
   final dio = Dio()..httpClientAdapter = server;
   return ProviderScope(
     overrides: [dioProvider.overrideWithValue(dio)],
     child: MaterialApp(
-      home: RecordPaymentScreen(bill: _bill, onDone: () {}),
+      home: screen ?? RecordPaymentScreen(bill: _bill, onDone: () {}),
     ),
   );
 }
 
-Future<void> _open(WidgetTester tester, _Server server) async {
+Future<void> _open(WidgetTester tester, _Server server, [Widget? screen]) async {
   tester.view.physicalSize = const Size(390, 844);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
-  await tester.pumpWidget(_host(server));
+  await tester.pumpWidget(_host(server, screen));
   await tester.pumpAndSettle();
 }
+
+final _ahead = RecordPaymentScreen(
+  tenancy: const {'id': 12, 'tenant_name': 'Rachel Okaalo', 'unit_number': '1A', 'balance': '0.00'},
+  onDone: () {},
+);
+
+RecordPaymentScreen _fixing({bool credit = false}) => RecordPaymentScreen(
+      payment: {
+        'id': 5,
+        'amount': '25500.00',
+        'method': 'bank',
+        'bank_name': 'Pesalink',
+        'bank_reference': 'PL123',
+        'tenant_name': 'Rachel Okaalo',
+        if (credit) 'is_credit': true,
+      },
+      onDone: () {},
+    );
 
 Future<void> _save(WidgetTester tester) async {
   await tester.tap(find.byType(KasaButton));
@@ -127,6 +147,73 @@ void main() {
   testWidgets('it warns that the tenant is texted', (tester) async {
     await _open(tester, _Server());
     expect(find.textContaining('Salome gets a text receipt'), findsOneWidget);
+  });
+
+  group('paid ahead, with no bill', () {
+    testWidgets('it is recorded against the tenant', (tester) async {
+      final server = _Server();
+      await _open(tester, server, _ahead);
+      await tester.tap(find.text('Cash'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, '25500');
+      await _save(tester);
+      expect(server.sent, {'tenancy': 12, 'method': 'cash', 'amount': 25500.0});
+    });
+
+    testWidgets('it says the money is kept for the next bill', (tester) async {
+      await _open(tester, _Server(), _ahead);
+      await tester.enterText(find.byType(TextField).first, '25500');
+      await tester.pump();
+      expect(find.text('KES 25,500 will be kept for their next bill.'), findsOneWidget);
+    });
+
+    testWidgets('a Pesalink payment needs its reference', (tester) async {
+      final server = _Server();
+      await _open(tester, server, _ahead);
+      await tester.tap(find.text('Bank / Pesalink'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, '25500');
+      await _save(tester);
+      expect(server.sent, isNull);
+    });
+  });
+
+  group('fixing how it was paid', () {
+    testWidgets('it asks for no amount', (tester) async {
+      await _open(tester, _Server(), _fixing());
+      expect(find.text('Amount paid (KES)'), findsNothing);
+    });
+
+    testWidgets('it starts on what was recorded', (tester) async {
+      await _open(tester, _Server(), _fixing());
+      expect(find.widgetWithText(TextField, 'PL123'), findsOneWidget);
+    });
+
+    testWidgets('it saves to the payment', (tester) async {
+      final server = _Server();
+      await _open(tester, server, _fixing());
+      await _save(tester);
+      expect(server.path, '/api/v1/payments/5/correct/');
+    });
+
+    testWidgets('money paid ahead is saved to its credit', (tester) async {
+      final server = _Server();
+      await _open(tester, server, _fixing(credit: true));
+      await _save(tester);
+      expect(server.path, '/api/v1/payments/credits/5/correct/');
+    });
+
+    testWidgets('it sends no amount', (tester) async {
+      final server = _Server();
+      await _open(tester, server, _fixing());
+      await _save(tester);
+      expect(server.sent!.containsKey('amount'), isFalse);
+    });
+
+    testWidgets('it says the tenant is not texted', (tester) async {
+      await _open(tester, _Server(), _fixing());
+      expect(find.textContaining("Rachel isn't texted"), findsOneWidget);
+    });
   });
 
   testWidgets('it fits a narrow phone', (tester) async {

@@ -44,10 +44,23 @@ class TenantHome extends StatelessWidget {
         ],
         _AmountCard(data: data),
         const SizedBox(height: 24),
-        KasaSectionHeader(data['stk_enabled'] == true ? 'Or pay by Paybill' : 'Pay by M-Pesa'),
-        const SizedBox(height: 12),
-        _PayTo(data: data),
-        if (bank.isNotEmpty) ...[
+        // A tenant their landlord has set to pay a bank account is shown only
+        // that account, so they are never given two places to send rent.
+        if (data['pay_bank'] is Map) ...[
+          const KasaSectionHeader('Pay by bank or Pesalink'),
+          const SizedBox(height: 12),
+          KasaListGroup(children: [
+            _CopyRow(label: 'Bank', value: '${data['pay_bank']['bank_name']}'),
+            _CopyRow(label: 'Account name', value: '${data['pay_bank']['account_name']}'),
+            _CopyRow(label: 'Account number', value: '${data['pay_bank']['account_number']}'),
+            _CopyRow(label: 'Reference', value: '$unit'),
+          ]),
+        ] else ...[
+          KasaSectionHeader(data['stk_enabled'] == true ? 'Or pay by Paybill' : 'Pay by M-Pesa'),
+          const SizedBox(height: 12),
+          _PayTo(data: data),
+        ],
+        if (bank.isNotEmpty && data['pay_bank'] is! Map) ...[
           const SizedBox(height: 24),
           const KasaSectionHeader('Or by bank'),
           const SizedBox(height: 12),

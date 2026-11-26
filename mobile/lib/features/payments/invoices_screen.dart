@@ -1042,6 +1042,17 @@ class _InvoiceDetailScreenState extends ConsumerState<_InvoiceDetailScreen> {
                   payment: pm,
                   canAddReceipt: isLandlord,
                   onAddReceipt: () => _captureEtimsReceipt(context, ref, pm['id'] as int),
+                  onFix: isLandlord && pm['correctable'] == true
+                      ? () => Navigator.of(context, rootNavigator: true).push(MaterialPageRoute(
+                            builder: (_) => RecordPaymentScreen(
+                              payment: {...pm, 'tenant_name': bill['tenant_name'], 'unit_number': bill['unit_number']},
+                              onDone: () {
+                                ref.invalidate(invoicesProvider);
+                                ref.invalidate(paymentsReceivedProvider);
+                              },
+                            ),
+                          ))
+                      : null,
                 ),
             ]),
         ],
@@ -1098,11 +1109,15 @@ class _BillPaymentRow extends StatelessWidget {
     required this.payment,
     required this.canAddReceipt,
     required this.onAddReceipt,
+    this.onFix,
   });
 
   final Map<String, dynamic> payment;
   final bool canAddReceipt;
   final VoidCallback onAddReceipt;
+
+  /// Set for a payment the landlord entered by hand, which can be corrected.
+  final VoidCallback? onFix;
 
   @override
   Widget build(BuildContext context) {
@@ -1155,6 +1170,15 @@ class _BillPaymentRow extends StatelessWidget {
                       ),
                     ),
                 ],
+                if (onFix != null)
+                  InkWell(
+                    onTap: onFix,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Text('Fix how it was paid',
+                          style: KasaFont.sans(fontSize: 13, fontWeight: FontWeight.w600, color: cs.primary)),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -1390,28 +1414,46 @@ class _PaymentMethodSheet extends StatelessWidget {
           ),
           const SizedBox(height: 20),
 
-          // ── M-Pesa STK Push ───────────────────────────────────────────
-          _MethodTile(
-            icon: Icons.phone_android_outlined,
-            color: KasaChannel.mpesa,
-            title: 'M-Pesa (STK Push)',
-            subtitle: 'We\'ll send a payment prompt directly to your phone.',
-            onTap: onStkPush,
-          ),
+          // A tenant set to pay a bank account is given only that account.
+          if (isTenant && invoice['pay_bank'] is Map)
+            KasaCard(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(children: [
+                KasaKeyValue('Pay by', Text('Bank or Pesalink', style: KasaFont.sans(fontSize: 14, color: cs.onSurface))),
+                for (final (label, key) in const [
+                  ('Bank', 'bank_name'),
+                  ('Account name', 'account_name'),
+                  ('Account number', 'account_number'),
+                  ('Reference', 'reference'),
+                ])
+                  KasaKeyValue(label,
+                      SelectableText('${invoice['pay_bank'][key]}', style: KasaFont.mono(fontSize: 14, color: cs.onSurface))),
+              ]),
+            )
+          else ...[
+            // ── M-Pesa STK Push ─────────────────────────────────────────
+            _MethodTile(
+              icon: Icons.phone_android_outlined,
+              color: KasaChannel.mpesa,
+              title: 'M-Pesa (STK Push)',
+              subtitle: 'We\'ll send a payment prompt directly to your phone.',
+              onTap: onStkPush,
+            ),
 
-          const SizedBox(height: 10),
+            const SizedBox(height: 10),
 
-          // ── M-Pesa Paybill (manual) ───────────────────────────────────
-          _MethodTile(
-            icon: Icons.dialpad_outlined,
-            color: KasaChannel.paybill,
-            title: 'M-Pesa Paybill',
-            subtitle: 'Pay manually via Lipa na M-Pesa then wait for confirmation.',
-            onTap: () {
-              Navigator.pop(context);
-              _showPaybillInstructions(context, invoice);
-            },
-          ),
+            // ── M-Pesa Paybill (manual) ─────────────────────────────────
+            _MethodTile(
+              icon: Icons.dialpad_outlined,
+              color: KasaChannel.paybill,
+              title: 'M-Pesa Paybill',
+              subtitle: 'Pay manually via Lipa na M-Pesa then wait for confirmation.',
+              onTap: () {
+                Navigator.pop(context);
+                _showPaybillInstructions(context, invoice);
+              },
+            ),
+          ],
 
           // ── Bank Transfer (landlord only) ─────────────────────────────
           if (!isTenant) ...[

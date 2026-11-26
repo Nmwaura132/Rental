@@ -13,7 +13,8 @@ import '../../core/utils/currency.dart';
 import '../../core/widgets/kasa_layout.dart';
 import '../../core/widgets/kasa_primitives.dart';
 import '../payments/invoices_screen.dart';
-import '../payments/unplaced_payments.dart';
+import '../payments/pay_way_sheet.dart';
+import '../payments/record_payment_screen.dart';
 import '../tenants/deposit_settlement_screen.dart';
 import '../tenants/tenant_removal.dart';
 import '../tenants/tenants_screen.dart';
@@ -119,22 +120,29 @@ class UnitDetailScreen extends ConsumerWidget {
             },
           ),
         ]);
-      } else if (isLandlord && toDouble(tenancy['balance']) > 0) {
+      } else if (isLandlord) {
+        // Recorded against the tenant, not a bill: it clears what they owe
+        // and keeps the rest for the next bill, so rent paid before its bill
+        // exists has somewhere to go.
         actionBar = KasaActionBar(children: [
           KasaButton(
             label: 'Record payment',
             variant: KasaButtonVariant.primary,
-            onTap: () async {
-              final id = await pickOpenBill(
-                context,
-                ref,
-                title: 'Which bill is this payment for?',
-                tenancyId: tenancy['id'] as int,
-              );
-              if (id == null || !context.mounted) return;
-              await recordPaymentOn(context, ref, id);
-              refresh();
-            },
+            onTap: () => Navigator.of(context, rootNavigator: true).push(MaterialPageRoute(
+              builder: (_) => RecordPaymentScreen(
+                tenancy: {
+                  'id': tenancy['id'],
+                  'unit_number': unit?['unit_number'],
+                  'tenant_name': tenantName,
+                  'balance': tenancy['balance'],
+                },
+                onDone: () {
+                  refresh();
+                  ref.invalidate(invoicesProvider);
+                  ref.invalidate(paymentsReceivedProvider);
+                },
+              ),
+            )),
           ),
         ]);
       }
@@ -237,7 +245,12 @@ class UnitDetailScreen extends ConsumerWidget {
           onRefresh: () async => refresh(),
           child: d['tenancy'] == null
               ? _VacantBody(data: d, isLandlord: isLandlord, onChangeRent: isLandlord ? changeThisRent : null)
-              : _OccupiedBody(data: d, isLandlord: isLandlord, onChangeRent: isLandlord ? changeThisRent : null),
+              : _OccupiedBody(
+                  data: d,
+                  isLandlord: isLandlord,
+                  onChangeRent: isLandlord ? changeThisRent : null,
+                  onChanged: refresh,
+                ),
         ),
       ),
     );
@@ -290,20 +303,42 @@ class _VacantBody extends StatelessWidget {
 
 // Occupied
 
-class _OccupiedBody extends StatelessWidget {
-  const _OccupiedBody({required this.data, required this.isLandlord, this.onChangeRent});
+class _OccupiedBody extends ConsumerWidget {
+  const _OccupiedBody({
+    required this.data,
+    required this.isLandlord,
+    required this.onChanged,
+    this.onChangeRent,
+  });
   final Map<String, dynamic> data;
   final bool isLandlord;
+  final VoidCallback onChanged;
 
   /// Landlords only: opens Change rent or deposit.
   final VoidCallback? onChangeRent;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final cs = Theme.of(context).colorScheme;
     final tenant = (data['tenant'] as Map?)?.cast<String, dynamic>() ?? const {};
     final tenancy = (data['tenancy'] as Map?)?.cast<String, dynamic>() ?? const {};
     final payments = (data['payments'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final credits = (tenancy['credits'] as List? ?? const []).cast<Map<String, dynamic>>();
+
+    void fix(Map<String, dynamic> payment) => Navigator.of(context, rootNavigator: true).push(MaterialPageRoute(
+          builder: (_) => RecordPaymentScreen(
+            payment: {
+              ...payment,
+              'tenant_name': tenant['name'],
+              'unit_number': (data['unit'] as Map?)?['unit_number'],
+            },
+            onDone: () {
+              onChanged();
+              ref.invalidate(invoicesProvider);
+              ref.invalidate(paymentsReceivedProvider);
+            },
+          ),
+        ));
     final repairs = (data['maintenance'] as List? ?? const []).cast<Map<String, dynamic>>();
     final leaving = tenancy['notice_effective_date'];
 
@@ -337,6 +372,41 @@ class _OccupiedBody extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 8),
+          KasaListGroup(children: [
+            KasaListRow(
+              tight: true,
+              title: 'Where they pay',
+              subtitle: _payWay(data),
+              trailing: Icon(Icons.chevron_right_rounded, color: cs.kasaTextSub),
+              onTap: () async {
+                final changed = await pickPayWay(context, ref,
+                    tenancyId: tenancy['id'] as int, current: tenancy['pay_account'] as int?);
+                if (changed) onChanged();
+              },
+            ),
+          ]),
+          if (credits.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            KasaListGroup(children: [
+              for (final c in credits)
+                KasaListRow(
+                  tight: true,
+                  title: 'Paid ahead · for the next bill',
+                  subtitle: [
+                    _paidBy(c),
+                    if (c['correctable'] == true) 'Tap to fix',
+                  ].join(' · '),
+                  onTap: c['correctable'] == true ? () => fix({...c, 'is_credit': true}) : null,
+                  trailing: Text(
+                    NumberFormat('#,##0').format(toDouble(c['amount'])),
+                    style: KasaFont.sans(
+                            fontSize: 15, fontWeight: FontWeight.w600, color: cs.onSurface)
+                        .copyWith(fontFeatures: KasaType.tabular),
+                  ),
+                ),
+            ]),
+          ],
+          const SizedBox(height: 16),
           if (payments.isEmpty)
             Text('No payments recorded yet.',
                 style: KasaFont.sans(fontSize: 14, color: cs.kasaTextSub))
@@ -346,10 +416,8 @@ class _OccupiedBody extends StatelessWidget {
                 KasaListRow(
                   tight: true,
                   title: _pretty(p['period_start'] ?? p['paid_at'], 'MMMM'),
-                  subtitle: [
-                    '${p['method_display'] ?? p['method'] ?? ''}',
-                    if ('${p['reference'] ?? ''}'.isNotEmpty) '${p['reference']}',
-                  ].join(' · '),
+                  subtitle: _paidBy(p),
+                  onTap: p['correctable'] == true ? () => fix(p) : null,
                   trailing: Text(
                     NumberFormat('#,##0').format(toDouble(p['amount'])),
                     style: KasaFont.sans(
@@ -584,11 +652,37 @@ Widget _value(BuildContext context, String text) {
   );
 }
 
-/// What the tenant types into M-Pesa for this unit, which a landlord reads out
-/// when a payment does not arrive where it was expected.
+/// "M-Pesa · UK4L815CKH", "Pesalink · PL123", "Cash".
+String _paidBy(Map<String, dynamic> p) {
+  final label = switch (p['method']) {
+    'mpesa' => 'M-Pesa',
+    'bank' => '${p['bank_name'] ?? ''}'.isNotEmpty ? '${p['bank_name']}' : 'Bank',
+    'cash' => 'Cash',
+    _ => '${p['method_display'] ?? p['method'] ?? ''}',
+  };
+  final reference = '${p['mpesa_receipt_number'] ?? p['bank_reference'] ?? p['reference'] ?? ''}';
+  return reference.isEmpty ? label : '$label · $reference';
+}
+
+String _payWay(Map<String, dynamic> data) {
+  final bank = (data['pay_bank'] as Map?)?.cast<String, dynamic>();
+  if (bank != null) return '${bank['bank_name']} · ${bank['account_number']}';
+  final account = '${data['pay_account'] ?? ''}';
+  return account.isEmpty ? 'Till ${data['paybill']}' : 'Paybill ${data['paybill']} · $account';
+}
+
+/// Where the tenant sends rent for this unit, which a landlord reads out when
+/// a payment does not arrive where it was expected.
 List<Widget> _payRows(BuildContext context, Map<String, dynamic> data) {
   final cs = Theme.of(context).colorScheme;
   Widget mono(String text) => Text(text, style: KasaFont.mono(fontSize: 14, color: cs.onSurface));
+  final bank = (data['pay_bank'] as Map?)?.cast<String, dynamic>();
+  if (bank != null) {
+    return [
+      KasaKeyValue('Bank', mono('${bank['bank_name']}')),
+      KasaKeyValue('Account', mono('${bank['account_number']}')),
+    ];
+  }
   final paybill = '${data['paybill'] ?? ''}';
   final account = '${data['pay_account'] ?? ''}';
   return [

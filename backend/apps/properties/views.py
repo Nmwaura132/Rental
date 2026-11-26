@@ -270,9 +270,10 @@ class UnitViewSet(viewsets.ModelViewSet):
             .first()
         )
 
-        from apps.payments.services import pay_to
+        from apps.payments.services import pay_bank, pay_to
 
-        paybill, pay_account = pay_to(unit)
+        paybill, pay_account = pay_to(unit, tenancy)
+        bank = pay_bank(tenancy) if tenancy else None
         payload = {
             "unit": UnitSerializer(unit).data,
             "property_name": unit.property.name,
@@ -280,6 +281,11 @@ class UnitViewSet(viewsets.ModelViewSet):
             # can read it out when a payment does not arrive where expected.
             "paybill": paybill,
             "pay_account": pay_account,
+            # Set when this tenant has been told to pay a bank account instead.
+            "pay_bank": None if bank is None else {
+                "bank_name": bank.bank_name, "account_name": bank.account_name,
+                "account_number": bank.account_number,
+            },
             "tenancy": None,
             "tenant": None,
             "payments": [],
@@ -321,6 +327,15 @@ class UnitViewSet(viewsets.ModelViewSet):
             payload["tenancy"]["deposit_paid"] = tenancy.deposit_paid
             payload["tenancy"]["balance"] = sum((b.balance for b in open_bills), Decimal("0"))
             payload["tenancy"]["overdue"] = open_bills.filter(status=Invoice.Status.OVERDUE).exists()
+            # Where this tenant pays, if not the usual paybill, and money they
+            # paid ahead that is waiting for a bill (it can still be corrected).
+            payload["tenancy"]["pay_account"] = tenancy.pay_account_id
+            payload["tenancy"]["credits"] = [
+                {"id": c.id, "amount": c.remaining, "method": c.method, "paid_at": c.paid_at,
+                 "correctable": c.first_payment_id is None and c.recorded_by_id is not None,
+                 **c.source_fields}
+                for c in tenancy.credits.filter(remaining__gt=0)
+            ]
         payload["tenant"] = {
             "id": tenant.id,
             "name": f"{tenant.first_name} {tenant.last_name}".strip(),
@@ -353,6 +368,14 @@ class UnitViewSet(viewsets.ModelViewSet):
                     "invoice_number": p.invoice.invoice_number,
                     "reference": p.mpesa_receipt_number or p.bank_reference or "",
                     "period_start": p.invoice.period_start,
+                    "bank_name": p.bank_name,
+                    "mpesa_receipt_number": p.mpesa_receipt_number,
+                    "bank_reference": p.bank_reference,
+                    "bank_account": p.bank_account,
+                    "bank_branch": p.bank_branch,
+                    # Only what the landlord typed in can be corrected; what
+                    # arrived from M-Pesa or the bank by itself cannot.
+                    "correctable": p.recorded_by_id is not None and p.method != Payment.Method.DEPOSIT,
                 }
                 for p in payments
             ]
@@ -497,5 +520,5 @@ def _bill_late(reading):
             tenancy.tenant_id,
             f"Dear {tenancy.tenant.first_name}, your {bill.period_start:%B} bill has "
             f"been updated: {line['description']} KES {line['amount']:,.0f} added. "
-            f"You now owe KES {bill.balance:,.0f}. {how_to_pay(tenancy.unit)}",
+            f"You now owe KES {bill.balance:,.0f}. {how_to_pay(tenancy)}",
         )

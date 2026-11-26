@@ -77,6 +77,10 @@ class KCBIPNView(APIView):
         "organizationShortCode": "777777",
         "tillNumber": "150150"
       }
+    A KCB till sends the "IPN - Till" format instead, its fields nested under
+    header and requestPayload; it is read into the same fields and answered
+    in the shape that format asks for.
+
     The `signature` header is base64 SHA256withRSA over the body, checked
     with KCB's public key (KCB_IPN_PUBLIC_KEY). KCB expects
     {"transactionID", "statusCode", "statusMessage"} back.
@@ -84,11 +88,53 @@ class KCBIPNView(APIView):
     permission_classes = [permissions.AllowAny]
 
     @staticmethod
-    def _reply(transaction_id, code, message, http_status=200):
-        return Response(
-            {"transactionID": transaction_id, "statusCode": code, "statusMessage": message},
-            status=http_status,
-        )
+    def _reply(payment, transaction_id, code, message, http_status=200):
+        if payment["till"]:
+            body = {
+                "header": {
+                    "messageID": payment["message_id"],
+                    "originatorConversationID": payment["conversation_id"],
+                    "statusCode": code,
+                    "statusMessage": message,
+                },
+                "responsePayload": {"transactionInfo": {"transactionId": transaction_id}},
+            }
+        else:
+            body = {"transactionID": transaction_id, "statusCode": code, "statusMessage": message}
+        return Response(body, status=http_status)
+
+    @staticmethod
+    def _read(data):
+        """The notification's fields, from either of KCB's formats."""
+        if not isinstance(data, dict):
+            data = {}
+        payload = data.get("requestPayload")
+        if isinstance(payload, dict):
+            header = data.get("header") or {}
+            paid = (payload.get("additionalData") or {}).get("notificationData") or {}
+            names = (paid.get("firstName"), paid.get("middleName"), paid.get("lastName"))
+            return {
+                "till": True,
+                "message_id": str(header.get("messageID", "")),
+                "conversation_id": str(header.get("originatorConversationID", "")),
+                "transaction_ref": str(paid.get("transactionID", "")).strip(),
+                "amount": paid.get("transactionAmt", ""),
+                "timestamp": str(header.get("timeStamp", "")),
+                "reference": str(paid.get("businessKey", "")).strip(),
+                "name": " ".join(str(n).strip() for n in names if n and str(n).strip()),
+                "mobile": str(paid.get("debitMSISDN", "")),
+                "shortcode": str((payload.get("primaryData") or {}).get("businessKey", "")).strip(),
+            }
+        return {
+            "till": False,
+            "transaction_ref": str(data.get("transactionReference", "")).strip(),
+            "amount": data.get("transactionAmount", ""),
+            "timestamp": str(data.get("timestamp", "")),
+            "reference": str(data.get("customerReference", "")).strip(),
+            "name": str(data.get("customerName", "")),
+            "mobile": str(data.get("customerMobileNumber", "")),
+            "shortcode": str(data.get("organizationShortCode", "")).strip(),
+        }
 
     def _signed_by_kcb(self, request) -> bool:
         import base64
@@ -106,18 +152,25 @@ class KCBIPNView(APIView):
             return False
         try:
             signature = base64.b64decode(request.headers.get("signature", ""), validate=True)
-            key = serialization.load_pem_public_key(pem.encode())
-            # WHY the raw bytes: re-serialised JSON would differ from what KCB signed.
-            key.verify(signature, request.body, padding.PKCS1v15(), hashes.SHA256())
-        except (InvalidSignature, ValueError, TypeError, binascii.Error):
+        except (ValueError, binascii.Error):
             return False
-        return True
+        # WHY several keys: KCB issued more than one (test and live), and the
+        # setting holds every PEM block they sent.
+        end = "-----END PUBLIC KEY-----"
+        for block in pem.split(end)[:-1]:
+            try:
+                key = serialization.load_pem_public_key((block.strip() + "\n" + end + "\n").encode())
+                # WHY the raw bytes: re-serialised JSON would differ from what KCB signed.
+                key.verify(signature, request.body, padding.PKCS1v15(), hashes.SHA256())
+            except (InvalidSignature, ValueError, TypeError):
+                continue
+            return True
+        return False
 
-    def _account(self, data):
-        """The landlord's KCB paybill this money came in on, once connected."""
+    def _account(self, shortcode):
+        """The landlord's KCB paybill or till this money came in on, once connected."""
         from .models import PaymentAccount
 
-        shortcode = str(data.get("organizationShortCode", "")).strip()
         if not shortcode:
             return None
         return PaymentAccount.objects.filter(
@@ -127,52 +180,54 @@ class KCBIPNView(APIView):
         ).first()
 
     def post(self, request):
+        # WHY the body first: once DRF parses request.data the raw bytes the
+        # signature covers can no longer be read.
+        request.body
+        data = request.data
+        payment = self._read(data)
         if not self._signed_by_kcb(request):
             logger.warning("KCB IPN: signature did not verify; rejected.")
-            return self._reply("", "1", "Invalid signature", status.HTTP_403_FORBIDDEN)
+            return self._reply(payment, "", "1", "Invalid signature", status.HTTP_403_FORBIDDEN)
 
-        data = request.data
-        transaction_ref = str(data.get("transactionReference", "")).strip()
+        transaction_ref = payment["transaction_ref"]
         if not transaction_ref:
-            return self._reply("", "1", "Missing transactionReference", status.HTTP_400_BAD_REQUEST)
+            return self._reply(payment, "", "1", "Missing transaction reference", status.HTTP_400_BAD_REQUEST)
 
         # KCB may resend; the same transaction is recorded once.
         if BankPaymentNotification.objects.filter(
             bank=BankPaymentNotification.Bank.KCB, transaction_ref=transaction_ref
         ).exists():
             logger.info("KCB IPN duplicate ignored: %s", transaction_ref)
-            return self._reply(transaction_ref, "0", "Notification received")
+            return self._reply(payment, transaction_ref, "0", "Notification received")
 
         try:
-            amount = Decimal(str(data.get("transactionAmount", "")).replace(",", ""))
+            amount = Decimal(str(payment["amount"]).replace(",", ""))
         except InvalidOperation:
             amount = Decimal("0")
         if amount <= 0:
-            logger.error("KCB IPN %s: unusable amount %r", transaction_ref, data.get("transactionAmount"))
-            return self._reply(transaction_ref, "1", "Invalid transactionAmount", status.HTTP_400_BAD_REQUEST)
+            logger.error("KCB IPN %s: unusable amount %r", transaction_ref, payment["amount"])
+            return self._reply(payment, transaction_ref, "1", "Invalid amount", status.HTTP_400_BAD_REQUEST)
 
         # WHY not refuse a bad timestamp: the money has arrived either way, and
         # a refusal would only make KCB resend it. KCB times are Nairobi time.
         try:
-            credited_at = dj_timezone.make_aware(
-                datetime.strptime(str(data.get("timestamp", "")), "%Y%m%d%H%M%S")
-            )
+            credited_at = dj_timezone.make_aware(datetime.strptime(payment["timestamp"], "%Y%m%d%H%M%S"))
         except ValueError:
             credited_at = dj_timezone.now()
 
-        account = self._account(data)
+        account = self._account(payment["shortcode"])
         notification = BankPaymentNotification.objects.create(
             bank=BankPaymentNotification.Bank.KCB,
             transaction_ref=transaction_ref,
             amount=amount,
-            payer_name=str(data.get("customerName", ""))[:120],
-            payer_account=str(data.get("customerMobileNumber", ""))[:60],
-            payment_ref=str(data.get("customerReference", "")).strip()[:100],
+            payer_name=payment["name"][:120],
+            payer_account=payment["mobile"][:60],
+            payment_ref=payment["reference"][:100],
             credited_at=credited_at,
             raw_payload=data,
-            # Whose money it is, known from the paybill it came in on. It is
-            # then matched only against that landlord's tenants, and if it
-            # matches none it waits in their "Payments to assign".
+            # Whose money it is, known from the paybill or till it came in on.
+            # It is then matched only against that landlord's tenants, and if
+            # it matches none it waits in their "Payments to assign".
             owner=account.owner if account else None,
         )
 
@@ -184,7 +239,7 @@ class KCBIPNView(APIView):
             from .tasks import process_bank_notification
             process_bank_notification.delay(notification.id)
 
-        return self._reply(transaction_ref, "0", "Notification received")
+        return self._reply(payment, transaction_ref, "0", "Notification received")
 
 
 # ─── Equity Jenga IPN ─────────────────────────────────────────────────────────

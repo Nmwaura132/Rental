@@ -1,6 +1,7 @@
 import re
 import logging
 import uuid
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError
@@ -14,6 +15,7 @@ from rest_framework.views import APIView
 from drf_spectacular.utils import extend_schema
 
 from apps.core.permissions import IsLandlord
+from apps.tenants.models import Tenancy
 from .models import Invoice, Payment, MpesaSTKRequest, PaymentAccount
 from .serializers import InvoiceSerializer, PaymentAccountSerializer, PaymentSerializer
 from .mpesa import make_idempotency_key
@@ -21,8 +23,11 @@ from .services import (
     apply_confirmed_payment,
     allocate_payment,
     apply_credit,
+    correct_payment,
     credit_remaining,
     how_to_pay,
+    paid_by_fields,
+    pay_bank,
     pay_to,
     prompts_allowed,
     receipt_text,
@@ -83,7 +88,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             f"for {unit.property.name} Unit {unit.unit_number} "
             f"has been issued. Amount: KES {invoice.amount_due:,.0f}. "
             f"Due: {invoice.due_date.strftime('%d %b %Y')}. "
-            f"{how_to_pay(unit)}"
+            f"{how_to_pay(invoice.tenancy)}"
         )
         send_sms.delay(tenant.id, msg)
 
@@ -180,7 +185,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             tenancy.tenant_id,
             f"Dear {tenancy.tenant.first_name}, a reminder that KES {invoice.balance:,.0f} "
             f"is still due on your {invoice.period_start:%B} bill for "
-            f"{unit.property.name} Unit {unit.unit_number}. {how_to_pay(unit)}",
+            f"{unit.property.name} Unit {unit.unit_number}. {how_to_pay(tenancy)}",
         )
         return Response({"sent": True})
 
@@ -203,7 +208,9 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     def record_payment(self, request):
         """
         Manually record a payment the landlord has confirmed — landlords only.
-        Body: { invoice, method, amount } plus, for M-Pesa, mpesa_receipt_number.
+        Body: { invoice or tenancy, method, amount } plus mpesa_receipt_number
+        for M-Pesa, or bank_reference (and optionally bank_name, bank_account,
+        bank_branch) for a bank or Pesalink transfer.
 
         WHY M-Pesa here: behind a paybill with no notifications, a tenant's
         M-Pesa payment only reaches Kasa by the landlord checking their
@@ -211,8 +218,13 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         tenant they paid cash. It is placed like one that arrives by itself:
         this bill, then their other open bills, and any excess as credit,
         because one transfer can't be split into two entries under one code.
+
+        WHY a tenancy with no bill: a tenant who pays before the month's bill
+        exists has nothing to record against. The money clears anything still
+        owed and the rest waits as credit for the next bill.
         """
         invoice_id = request.data.get("invoice")
+        tenancy_id = request.data.get("tenancy")
         method = request.data.get("method")
         amount = request.data.get("amount")
 
@@ -222,6 +234,8 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 {"error": f"Method must be one of: {[m.value for m in allowed_methods]}"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if not invoice_id and not tenancy_id:
+            return Response({"error": "Say which bill or tenant this is for."}, status=status.HTTP_400_BAD_REQUEST)
 
         # WHY: Decimal(str(...)) is the only safe path for money. float() loses
         # precision (e.g. 1000.10 -> 1000.1000000000001 in IEEE-754) and that drift
@@ -233,98 +247,156 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         except (TypeError, ValueError, InvalidOperation):
             return Response({"error": "Amount must be a positive number."}, status=status.HTTP_400_BAD_REQUEST)
 
-        bank_fields = {}
-        code = ""
+        fields = paid_by_fields(method, request.data)
+        code, reference = fields["mpesa_receipt_number"], fields["bank_reference"]
         if method == Payment.Method.MPESA:
-            code = str(request.data.get("mpesa_receipt_number") or "").strip().upper()
-            if not re.fullmatch(r"[A-Z0-9]{8,12}", code):
-                return Response(
-                    {"error": "Enter the M-Pesa code from the message, like SIR4K7X2QP."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            # WHY: a code identifies one transfer, so seeing it again means the
-            # same money is being entered twice.
-            if Payment.objects.filter(mpesa_receipt_number=code).exists():
-                return Response(
-                    {"error": f"M-Pesa code {code} has already been recorded."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            bank_fields = {"mpesa_receipt_number": code}
-        if method == Payment.Method.BANK:
-            bank_fields = {
-                "bank_name": (request.data.get("bank_name") or "").strip() or None,
-                "bank_account": (request.data.get("bank_account") or "").strip() or None,
-                "bank_reference": (request.data.get("bank_reference") or "").strip() or None,
-                "bank_branch": (request.data.get("bank_branch") or "").strip() or None,
-            }
+            error = _mpesa_code_error(code)
+            if error:
+                return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+        if method == Payment.Method.BANK and not invoice_id and not reference:
+            # The reference is what stops one transfer being entered twice.
+            return Response(
+                {"error": "Enter the reference from the bank or Pesalink message."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        payment_fields = {k: v for k, v in fields.items() if v}
 
         try:
-            invoice = _invoice_qs_for_user(request.user).get(id=invoice_id)
+            if not invoice_id:
+                tenancy = Tenancy.objects.select_related("tenant", "unit__property").get(
+                    id=tenancy_id, unit__property__owner=request.user, status=Tenancy.Status.ACTIVE,
+                )
+                key = {
+                    Payment.Method.MPESA: f"mpesa:{code}",
+                    Payment.Method.BANK: f"bank:{reference}",
+                    Payment.Method.CASH: f"cash:{uuid.uuid4().hex}",
+                }[method]
+                parts, credit, created = allocate_payment(
+                    tenancy=tenancy,
+                    amount=amount,
+                    method=method,
+                    idempotency_key=key,
+                    paid_at=timezone.now(),
+                    payment_fields=payment_fields,
+                    recorded_by=request.user,
+                )
+                return self._receipted(tenancy, parts, credit, created)
 
+            invoice = _invoice_qs_for_user(request.user).get(id=invoice_id)
             if method == Payment.Method.MPESA:
                 if invoice.status in [Invoice.Status.PAID, Invoice.Status.CANCELLED]:
                     return Response(
                         {"error": "This bill is closed. Open a bill that is still owed."},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                parts, credit, _ = allocate_payment(
+                parts, credit, created = allocate_payment(
                     tenancy=invoice.tenancy,
                     amount=amount,
                     method=method,
                     idempotency_key=f"mpesa:{code}",
                     paid_at=timezone.now(),
-                    payment_fields=bank_fields,
+                    payment_fields=payment_fields,
                     recorded_by=request.user,
                     first_invoice_id=invoice.pk,
                 )
-            else:
-                # WHY: cash or bank typed by hand has no transfer behind it to
-                # check against, so a figure above the balance is a slip or a
-                # false entry — and because confirmed payments are immutable, it
-                # cannot be corrected afterwards. Sending the excess to the invoice
-                # it belongs to also keeps the KRA rent roll honest.
-                outstanding = invoice.amount_due - (invoice.amount_paid or Decimal("0"))
-                if amount > outstanding:
-                    return Response(
-                        {
-                            "error": (
-                                f"That is more than this invoice is owed. Outstanding "
-                                f"balance is KES {outstanding:,.2f}. Record the excess "
-                                f"against the invoice it belongs to."
-                            )
-                        },
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
+                return self._receipted(invoice.tenancy, parts, credit, created)
 
-                payment, _ = apply_confirmed_payment(
-                    invoice_id=invoice.pk,
-                    method=method,
-                    amount=amount,
-                    idempotency_key=f"{method}:{uuid.uuid4().hex}",
-                    paid_at=timezone.now(),
-                    payment_fields=bank_fields,
-                    # A hand-entered payment is permanent and cannot be edited, so
-                    # the record has to say who entered it.
-                    recorded_by=request.user,
+            # WHY: cash or bank typed against a bill has no transfer behind it
+            # to check against, so a figure above the balance is a slip. Money
+            # paid ahead is recorded against the tenant instead, where the
+            # landlord is told it will be kept for the next bill.
+            outstanding = invoice.amount_due - (invoice.amount_paid or Decimal("0"))
+            if amount > outstanding:
+                return Response(
+                    {
+                        "error": (
+                            f"That is more than this invoice is owed. Outstanding "
+                            f"balance is KES {outstanding:,.2f}. Record the excess "
+                            f"against the invoice it belongs to."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-                parts, credit = [payment], None
-        except Invoice.DoesNotExist:
-            return Response({"error": "Invoice not found."}, status=status.HTTP_404_NOT_FOUND)
+            payment, created = apply_confirmed_payment(
+                invoice_id=invoice.pk,
+                method=method,
+                amount=amount,
+                idempotency_key=f"{method}:{uuid.uuid4().hex}",
+                paid_at=timezone.now(),
+                payment_fields=payment_fields,
+                # A hand-entered payment is permanent, so the record has to
+                # say who entered it.
+                recorded_by=request.user,
+            )
+            return self._receipted(invoice.tenancy, [payment], None, created)
+        except (Invoice.DoesNotExist, Tenancy.DoesNotExist):
+            return Response({"error": "Bill or tenant not found."}, status=status.HTTP_404_NOT_FOUND)
         except DjangoValidationError as exc:
             return Response({"error": exc.messages[0]}, status=status.HTTP_400_BAD_REQUEST)
         except IntegrityError:
             # Two entries of one code at once: the check above passed for both.
             return Response(
-                {"error": "That M-Pesa code has already been recorded."},
+                {"error": "That payment has already been recorded."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+    def _receipted(self, tenancy, parts, credit, created):
+        if not created:
+            # The same code or reference was entered before, perhaps on a
+            # payment since corrected to another, so this is the same money.
+            return Response(
+                {"error": "That payment has already been recorded."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         # WHY: while every payment is entered by hand, this SMS is the tenant's
         # only proof that the landlord has it.
         from apps.notifications.tasks import send_sms
 
-        send_sms.delay(invoice.tenancy.tenant_id, receipt_text(parts, credit))
-        return Response(PaymentSerializer(parts[0]).data, status=status.HTTP_201_CREATED)
+        send_sms.delay(tenancy.tenant_id, receipt_text(parts, credit))
+        if parts:
+            return Response(PaymentSerializer(parts[0]).data, status=status.HTTP_201_CREATED)
+        return Response({"credit": str(credit.amount), "tenancy": tenancy.pk}, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="correct",
+            permission_classes=[IsLandlord])
+    def correct(self, request, pk=None):
+        """Change how a hand-entered payment was made: its method and
+        reference. The amount, bill and date stay as they are, the change is
+        kept on record, and no text is sent.
+
+        WHY only hand-entered ones: a payment that arrived from M-Pesa or the
+        bank by itself is what the provider said, not a guess to be fixed.
+        """
+        try:
+            payment = Payment.objects.select_related("carried_from").get(
+                pk=pk, invoice__tenancy__unit__property__owner=request.user,
+                status=Payment.Status.CONFIRMED,
+            )
+        except Payment.DoesNotExist:
+            return Response({"error": "Payment not found."}, status=status.HTTP_404_NOT_FOUND)
+        # A later piece of a split payment is corrected through the first.
+        payment = payment.carried_from or payment
+        if payment.recorded_by_id is None or payment.method == Payment.Method.DEPOSIT:
+            return Response(
+                {"error": "Only a payment entered by hand can be corrected."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return _apply_correction(request, payment=payment)
+
+    @action(detail=False, methods=["post"], url_path=r"credits/(?P<credit_id>\d+)/correct",
+            permission_classes=[IsLandlord])
+    def correct_credit(self, request, credit_id=None):
+        """The same, for money paid ahead that is still waiting for its bill."""
+        from .models import TenancyCredit
+
+        try:
+            credit = TenancyCredit.objects.get(
+                pk=credit_id, tenancy__unit__property__owner=request.user,
+                first_payment__isnull=True, recorded_by__isnull=False,
+            )
+        except TenancyCredit.DoesNotExist:
+            return Response({"error": "Payment not found."}, status=status.HTTP_404_NOT_FOUND)
+        return _apply_correction(request, credit=credit)
 
     @action(detail=True, methods=["post"], url_path="etims-receipt",
             permission_classes=[IsLandlord])
@@ -360,6 +432,65 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         payment.etims_receipt_number = number
         payment.save(update_fields=["etims_receipt_number"])
         return Response(PaymentSerializer(payment).data)
+
+
+def _mpesa_code_error(code, exclude_pk=None, exclude_credit_pk=None):
+    from .models import TenancyCredit
+
+    if not code or not re.fullmatch(r"[A-Z0-9]{8,12}", code):
+        return "Enter the M-Pesa code from the message, like SIR4K7X2QP."
+    # WHY: a code identifies one transfer, so seeing it again means the same
+    # money is being entered twice. Credit still waiting for its bill counts
+    # too: it becomes a payment under that code when the bill is raised, and a
+    # clash then would stop that month's bills being made.
+    if (
+        Payment.objects.filter(mpesa_receipt_number=code).exclude(pk=exclude_pk).exists()
+        or TenancyCredit.objects.filter(remaining__gt=0, first_payment__isnull=True,
+                                        source_fields__mpesa_receipt_number=code)
+        .exclude(pk=exclude_credit_pk).exists()
+    ):
+        return f"M-Pesa code {code} has already been recorded."
+    return None
+
+
+def _apply_correction(request, *, payment=None, credit=None):
+    method = request.data.get("method")
+    if method not in (Payment.Method.MPESA, Payment.Method.BANK, Payment.Method.CASH):
+        return Response({"error": "Choose M-Pesa, bank or cash."}, status=status.HTTP_400_BAD_REQUEST)
+    fields = paid_by_fields(method, request.data)
+    if method == Payment.Method.MPESA:
+        error = _mpesa_code_error(
+            fields["mpesa_receipt_number"],
+            exclude_pk=payment.pk if payment else None,
+            exclude_credit_pk=credit.pk if credit else None,
+        )
+        if error:
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+    if method == Payment.Method.BANK and not fields["bank_reference"]:
+        return Response(
+            {"error": "Enter the reference from the bank or Pesalink message."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    try:
+        correct_payment(user=request.user, method=method, fields=fields, payment=payment, credit=credit)
+    except IntegrityError:
+        return Response({"error": "That M-Pesa code has already been recorded."}, status=status.HTTP_400_BAD_REQUEST)
+    if payment is not None:
+        payment.refresh_from_db()
+        return Response(PaymentSerializer(payment).data)
+    credit.refresh_from_db()
+    return Response({"id": credit.pk, "method": credit.method, **credit.source_fields})
+
+
+def _bank_details(account) -> dict | None:
+    if account is None:
+        return None
+    return {
+        "bank_name": account.bank_name,
+        "bank_branch": account.bank_branch,
+        "account_name": account.account_name,
+        "account_number": account.account_number,
+    }
 
 
 def _bank_accounts(landlord) -> list[dict]:
@@ -470,8 +601,11 @@ class DashboardStatsView(APIView):
                     ],
                 },
                 "open_bills": open_bills.count(),
-                "pay_account": pay_to(tenancy.unit)[1] if tenancy else None,
-                "stk_enabled": prompts_allowed(tenancy.unit) if tenancy else False,
+                "pay_account": pay_to(tenancy.unit, tenancy)[1] if tenancy else None,
+                "stk_enabled": prompts_allowed(tenancy) if tenancy else False,
+                # Set when this tenant pays into a bank account (Pesalink or a
+                # transfer) instead of the paybill; the app shows it instead.
+                "pay_bank": _bank_details(pay_bank(tenancy)) if tenancy else None,
                 # Bank details, for a tenant paying by transfer or at a branch.
                 "bank_accounts": _bank_accounts(landlord),
                 "credit": credit_remaining(tenancy) if tenancy else 0,
@@ -498,7 +632,7 @@ class DashboardStatsView(APIView):
                 # no giver on record predates landlords being able to give one.
                 "notice_by": _notice_by(tenancy),
                 "notice_reason": tenancy.notice_reason if _notice_by(tenancy) == "landlord" else "",
-                "mpesa_paybill": pay_to(tenancy.unit)[0] if tenancy else django_settings.RENT_PAYBILL,
+                "mpesa_paybill": pay_to(tenancy.unit, tenancy)[0] if tenancy else django_settings.RENT_PAYBILL,
             })
 
         # Landlord / caretaker dashboard
@@ -560,8 +694,22 @@ class DashboardStatsView(APIView):
             (min(b.amount_paid, b.amount_due) for b in this_months_bills), Decimal("0")
         )
 
+        # The same for the months before, newest first, so Home can be swiped
+        # back a few months without opening the statement.
+        collected_months = []
+        start = this_month
+        for _ in range(3):
+            bills = invoices.filter(period_start=start).exclude(status=Invoice.Status.CANCELLED)
+            collected_months.append({
+                "month": start,
+                "expected": bills.aggregate(total=Sum("amount_due"))["total"] or Decimal("0"),
+                "collected": sum((min(b.amount_paid, b.amount_due) for b in bills), Decimal("0")),
+            })
+            start = (start - timedelta(days=1)).replace(day=1)
+
         return Response({
             **occupancy,
+            "collected_months": collected_months,
             "monthly_collected_kes": monthly_collected,
             "expected_this_month_kes": expected,
             "collected_against_expected_kes": collected_against,
@@ -662,7 +810,7 @@ class MpesaSTKPushView(APIView):
         # A shared bank paybill cannot send prompts, and a landlord's own
         # paybill is not the one a prompt pays. Refuse plainly rather than let
         # Safaricom's error surface as "STK Push failed".
-        if not prompts_allowed(invoice.tenancy.unit):
+        if not prompts_allowed(invoice.tenancy):
             return Response(
                 {"error": "M-Pesa prompts are switched off for this account. Pay to the paybill and account number instead."},
                 status=400,
