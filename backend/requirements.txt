@@ -1,6 +1,6 @@
 # ── Core ──────────────────────────────────────────────────────────────────────
 Django==5.2.17
-djangorestframework==3.17.2
+djangorestframework==3.18.2
 django-environ==0.11.2
 phonenumbers==8.13.52            # Python port of Google's libphonenumber
 sqlparse==0.6.0                  # Django's transitive dep — pinned to clear a lexer DoS CVE
@@ -19,7 +19,7 @@ django-axes==7.0.0               # brute-force login protection
 celery==5.4.0
 kombu==5.6.2                     # celery transport; 5.7 needs redis-py 6.1+, and an unpinned rebuild pulled it in
 amqp==5.3.1
-msgpack==1.2.1                   # celery serializer — pinned to clear GHSA-6v7p-g79w-8964
+msgpack==1.2.3                   # celery serializer — pinned to clear GHSA-6v7p-g79w-8964
 django-celery-beat==2.8.1        # DB-backed periodic tasks — 2.7.0 caps Django<5.2
 django-celery-results==2.5.1     # store task results in DB
 redis==5.2.0
@@ -35,7 +35,7 @@ urllib3==2.8.0
 # ── Notifications ─────────────────────────────────────────────────────────────
 
 # ── Files & PDFs ─────────────────────────────────────────────────────────────
-Pillow==12.3.0                   # image handling (maintenance photos)
+Pillow==13.0.0                   # image handling (maintenance photos)
 reportlab==4.2.5                 # PDF receipts & lease documents
 openpyxl==3.1.5                  # Excel statements
 django-storages[s3]==1.14.4
