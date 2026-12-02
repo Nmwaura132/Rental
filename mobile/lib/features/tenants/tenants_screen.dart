@@ -13,6 +13,7 @@ import '../../core/theme/kasa_tokens.dart';
 import '../../core/utils/api_error.dart';
 import '../../core/utils/kra.dart';
 import '../../core/utils/phone.dart';
+import '../../core/widgets/kasa_layout.dart';
 import '../../core/widgets/kasa_primitives.dart';
 import '../../shared/widgets/shimmer_loading.dart';
 import 'deposit_settlement_screen.dart';
@@ -822,9 +823,126 @@ num _extrasTotal(List<Map<String, dynamic>> extras) =>
 
 String _kes(num amount) => 'KES ${NumberFormat('#,###').format(amount)}';
 
-/// "Service Charge already paid", or "Extras already paid" for several.
-String _extrasPaidTitle(List<Map<String, dynamic>> extras) =>
-    extras.length == 1 ? '${extras.single['name']} already paid' : 'Extras already paid';
+/// What the tenant paid to move in. Recorded once the tenancy exists, through
+/// the same endpoint as any other payment, so it is split over the move-in
+/// bill the same way and the tenant gets the usual receipt by text.
+class _MoveInPayment {
+  String method = 'mpesa';
+  final amount = TextEditingController();
+  final reference = TextEditingController();
+
+  void dispose() {
+    amount.dispose();
+    reference.dispose();
+  }
+
+  num get entered => num.tryParse(amount.text.replaceAll(',', '')) ?? 0;
+
+  /// Checked before anything is saved: a tenancy created and then a payment
+  /// refused would leave the landlord half done.
+  String? get problem {
+    if (entered <= 0) return null;
+    final code = reference.text.trim().toUpperCase();
+    if (method == 'mpesa' && !RegExp(r'^[A-Z0-9]{8,12}$').hasMatch(code)) {
+      return 'Enter the M-Pesa code from the message, like SIR4K7X2QP.';
+    }
+    if (method == 'bank' && code.isEmpty) return 'Enter the reference from the bank or Pesalink message.';
+    return null;
+  }
+
+  /// Null when recorded or there was nothing to record; otherwise why not.
+  Future<String?> record(Dio dio, int tenancyId) async {
+    if (entered <= 0) return null;
+    final code = reference.text.trim().toUpperCase();
+    try {
+      await dio.post('/api/v1/payments/record/', data: {
+        'tenancy': tenancyId,
+        'method': method,
+        'amount': entered,
+        if (method == 'mpesa') 'mpesa_receipt_number': code,
+        if (method == 'bank') 'bank_reference': code,
+      });
+      return null;
+    } catch (e) {
+      return apiError(e);
+    }
+  }
+}
+
+/// The "what did they pay" fields, the same on both move-in forms.
+class _MoveInPaymentFields extends StatelessWidget {
+  const _MoveInPaymentFields({required this.payment, required this.onChanged, this.error});
+
+  final _MoveInPayment payment;
+  final VoidCallback onChanged;
+  final String? error;
+
+  @override
+  Widget build(BuildContext context) {
+    final isBank = payment.method == 'bank';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 12),
+        const Text('Payment received', style: TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          for (final (value, label) in const [('mpesa', 'M-Pesa'), ('bank', 'Bank / Pesalink'), ('cash', 'Cash')])
+            KasaFilterPill(
+              label: label,
+              selected: payment.method == value,
+              onTap: () {
+                payment.method = value;
+                onChanged();
+              },
+            ),
+        ]),
+        const SizedBox(height: 8),
+        TextField(
+          controller: payment.amount,
+          keyboardType: TextInputType.number,
+          inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]'))],
+          onChanged: (_) => onChanged(),
+          decoration: const InputDecoration(
+            labelText: 'Amount received (KES)',
+            helperText: 'Leave empty if they have not paid yet.',
+            isDense: true,
+          ),
+        ),
+        if (payment.method != 'cash') ...[
+          const SizedBox(height: 8),
+          TextField(
+            controller: payment.reference,
+            textCapitalization: TextCapitalization.characters,
+            inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9]'))],
+            onChanged: (_) => onChanged(),
+            decoration: InputDecoration(
+              labelText: isBank ? 'Bank or Pesalink reference' : 'M-Pesa code',
+              hintText: isBank ? 'e.g. FT25001234567' : 'e.g. SIR4K7X2QP',
+              errorText: error,
+              isDense: true,
+            ),
+          ),
+        ],
+        const SizedBox(height: 4),
+        Text(
+          'They get a welcome text, then a receipt for what you enter here.',
+          style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.kasaTextSub),
+        ),
+      ],
+    );
+  }
+}
+
+String _addedMessage({required String? paymentError, required bool paid}) {
+  if (paymentError != null) {
+    return 'Tenant added and welcomed, but the payment was not recorded: $paymentError '
+        'Record it from Money.';
+  }
+  return paid
+      ? 'Tenant added. Welcome and receipt sent by text.'
+      : 'Tenant added and welcomed by text. Their move-in bill is in Money.';
+}
 
 class _AddTenantForm extends ConsumerStatefulWidget {
   const _AddTenantForm({required this.onDone, this.forUnitId});
@@ -864,8 +982,8 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
   bool get _alreadyLiving =>
       _startDate.isBefore(DateTime(DateTime.now().year, DateTime.now().month));
   bool _depositPaid = false;
-  bool _rentPaid = false;
-  bool _extrasPaid = false;
+  final _payment = _MoveInPayment();
+  String? _paymentError;
   List<Map<String, dynamic>> _extras = const [];
   Map<String, dynamic>? _unit;
   final _uiDate = DateFormat('dd MMM yyyy');
@@ -908,6 +1026,7 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
     _occupationCtrl.dispose();
     _kinNameCtrl.dispose();
     _kinPhoneCtrl.dispose();
+    _payment.dispose();
     super.dispose();
   }
 
@@ -936,32 +1055,30 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
   Future<String?> _openTenancy(int tenantId) async {
     final rent = _unit!['rent_amount'];
     final deposit = _unit!['deposit_amount'];
+    final dio = ref.read(dioProvider);
+    final int tenancyId;
     try {
-      await ref.read(dioProvider).post('/api/v1/tenants/tenancies/', data: {
+      final res = await dio.post('/api/v1/tenants/tenancies/', data: {
         'tenant': tenantId,
         'unit': widget.forUnitId,
         'start_date': _apiDateFmt.format(_startDate),
         'rent_amount': rent,
         'deposit_amount': deposit,
         'deposit_paid': _depositPaid,
-        'rent_paid': _rentPaid && !_alreadyLiving,
-        'extras_paid': _extrasPaid && !_alreadyLiving,
       });
+      tenancyId = res.data['id'] as int;
     } catch (_) {
       return null;
     }
     if (_alreadyLiving) return 'Tenant added. Their bills start with next month.';
-    final total = (_rentPaid ? 0 : (num.tryParse('$rent') ?? 0)) +
-        (_depositPaid ? 0 : (num.tryParse('$deposit') ?? 0)) +
-        (_extrasPaid ? 0 : _extrasTotal(_extras));
-    // Nothing is texted to them on adding, so the message must not say it was.
-    if (total == 0) return 'Tenant added. Their move-in is fully paid.';
-    return 'Tenant added. Their move-in bill of KES ${NumberFormat('#,###').format(total)} '
-        'is in Money; nothing has been texted to them.';
+    final error = await _payment.record(dio, tenancyId);
+    return _addedMessage(paymentError: error, paid: _payment.entered > 0);
   }
 
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
+    setState(() => _paymentError = _alreadyLiving ? null : _payment.problem);
+    if (_paymentError != null) return;
     setState(() => _loading = true);
     try {
       final dio = ref.read(dioProvider);
@@ -1274,9 +1391,8 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
                       _MoveInSummary(
                         unit: _unit!,
                         depositPaid: _depositPaid,
-                        rentPaid: _rentPaid,
                         extras: _extras,
-                        extrasPaid: _extrasPaid,
+                        received: _payment.entered,
                       ),
                     const SizedBox(height: 8),
                     InkWell(
@@ -1308,7 +1424,7 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
                       Padding(
                         padding: const EdgeInsets.only(top: 6),
                         child: Text(
-                          'Already living here: no move-in bill or welcome SMS. '
+                          'Already living here: no move-in bill or welcome text. '
                           'Their bills start with the next month.',
                           style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.kasaTextSub),
                         ),
@@ -1319,33 +1435,18 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
                       onChanged: (v) => setState(() => _depositPaid = v),
                       title: const Text('Deposit already paid'),
                       subtitle: Text(
-                        '${_kes(num.tryParse('${_unit?['deposit_amount']}') ?? 0)}. Leave off to bill it',
+                        '${_kes(num.tryParse('${_unit?['deposit_amount']}') ?? 0)}, handed over before today. '
+                        'Leave off if it is part of the payment below',
                         style: const TextStyle(fontSize: 12),
                       ),
                     ),
-                    // Only for a move-in: someone already living here gets no
-                    // move-in bill, so there is no first rent to mark paid.
-                    if (!_alreadyLiving)
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: _rentPaid,
-                        onChanged: (v) => setState(() => _rentPaid = v),
-                        title: const Text("First month's rent already paid"),
-                        subtitle: Text(
-                          '${_kes(num.tryParse('${_unit?['rent_amount']}') ?? 0)}. Recorded as cash you received',
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    if (!_alreadyLiving && _extras.isNotEmpty)
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: _extrasPaid,
-                        onChanged: (v) => setState(() => _extrasPaid = v),
-                        title: Text(_extrasPaidTitle(_extras)),
-                        subtitle: Text(
-                          '${_kes(_extrasTotal(_extras))}. Recorded as cash you received',
-                          style: const TextStyle(fontSize: 12),
-                        ),
+                    // Only a landlord can record money, and only a move-in has
+                    // a bill for it to go against.
+                    if (!_alreadyLiving && ref.watch(userRoleProvider).valueOrNull == 'landlord')
+                      _MoveInPaymentFields(
+                        payment: _payment,
+                        error: _paymentError,
+                        onChanged: () => setState(() => _paymentError = null),
                       ),
                     const SizedBox(height: 4),
                   ],
@@ -1430,9 +1531,8 @@ class _AddTenancyDialogState extends ConsumerState<_AddTenancyDialog> {
   final _rentCtrl = TextEditingController();
   final _depositCtrl = TextEditingController();
   bool _depositPaid = false;
-  bool _rentPaid = false;
-  bool _extrasPaid = false;
-  List<Map<String, dynamic>> _extras = const [];
+  final _payment = _MoveInPayment();
+  String? _paymentError;
   final _notesCtrl = TextEditingController();
   bool _submitting = false;
 
@@ -1474,6 +1574,7 @@ class _AddTenancyDialogState extends ConsumerState<_AddTenancyDialog> {
     _rentCtrl.dispose();
     _depositCtrl.dispose();
     _notesCtrl.dispose();
+    _payment.dispose();
     super.dispose();
   }
 
@@ -1523,20 +1624,7 @@ class _AddTenancyDialogState extends ConsumerState<_AddTenancyDialog> {
       _vacantUnits = vacantUnits;
       _rentCtrl.clear();
       _depositCtrl.clear();
-      _extras = const [];
-      _extrasPaid = false;
     });
-    _loadExtras(id);
-  }
-
-  Future<void> _loadExtras(int? propertyId) async {
-    try {
-      final extras = await _fixedExtras(ref, propertyId);
-      if (mounted) setState(() => _extras = extras);
-    } catch (_) {
-      // Without the list the option simply does not show; the bill is right
-      // either way, and extras can be recorded from Money.
-    }
   }
 
   void _onUnitChanged(int? id) {
@@ -1587,10 +1675,13 @@ class _AddTenancyDialogState extends ConsumerState<_AddTenancyDialog> {
       return;
     }
 
+    setState(() => _paymentError = _alreadyLiving ? null : _payment.problem);
+    if (_paymentError != null) return;
+
     setState(() => _submitting = true);
     try {
       final dio = ref.read(dioProvider);
-      await dio.post('/api/v1/tenants/tenancies/', data: {
+      final res = await dio.post('/api/v1/tenants/tenancies/', data: {
         'tenant': _selectedTenantId,
         'unit': _selectedUnitId,
         'start_date': _apiDate.format(_startDate),
@@ -1598,17 +1689,19 @@ class _AddTenancyDialogState extends ConsumerState<_AddTenancyDialog> {
         'rent_amount': rent,
         'deposit_amount': deposit,
         'deposit_paid': _depositPaid,
-        'rent_paid': _rentPaid && !_alreadyLiving,
-        'extras_paid': _extrasPaid && !_alreadyLiving,
         'notes': _notesCtrl.text.trim(),
       });
+      final paymentError =
+          _alreadyLiving ? null : await _payment.record(dio, res.data['id'] as int);
       widget.onDone();
       if (mounted) {
         final messenger = ScaffoldMessenger.of(context);
         Navigator.pop(context);
-        messenger.showSnackBar(const SnackBar(
-          content: Text('Tenancy created successfully.'),
-          backgroundColor: Colors.green,
+        messenger.showSnackBar(SnackBar(
+          content: Text(_alreadyLiving
+              ? 'Tenancy created. Their bills start with next month.'
+              : _addedMessage(paymentError: paymentError, paid: _payment.entered > 0)),
+          backgroundColor: paymentError == null ? Colors.green : Theme.of(context).colorScheme.error,
         ));
       }
     } catch (e) {
@@ -1775,22 +1868,11 @@ class _AddTenancyDialogState extends ConsumerState<_AddTenancyDialog> {
                               setState(() => _depositPaid = v ?? false),
                           controlAffinity: ListTileControlAffinity.leading,
                         ),
-                        if (!_alreadyLiving)
-                          CheckboxListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text("First month's rent already paid"),
-                            value: _rentPaid,
-                            onChanged: (v) => setState(() => _rentPaid = v ?? false),
-                            controlAffinity: ListTileControlAffinity.leading,
-                          ),
-                        if (!_alreadyLiving && _extras.isNotEmpty)
-                          CheckboxListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(_extrasPaidTitle(_extras)),
-                            subtitle: Text(_kes(_extrasTotal(_extras))),
-                            value: _extrasPaid,
-                            onChanged: (v) => setState(() => _extrasPaid = v ?? false),
-                            controlAffinity: ListTileControlAffinity.leading,
+                        if (!_alreadyLiving && ref.watch(userRoleProvider).valueOrNull == 'landlord')
+                          _MoveInPaymentFields(
+                            payment: _payment,
+                            error: _paymentError,
+                            onChanged: () => setState(() => _paymentError = null),
                           ),
                       ],
                     ),
@@ -1905,16 +1987,16 @@ class _MoveInSummary extends StatelessWidget {
   const _MoveInSummary({
     required this.unit,
     required this.depositPaid,
-    required this.rentPaid,
     required this.extras,
-    required this.extrasPaid,
+    required this.received,
   });
 
   final Map<String, dynamic> unit;
   final bool depositPaid;
-  final bool rentPaid;
   final List<Map<String, dynamic>> extras;
-  final bool extrasPaid;
+
+  /// Entered in the payment section below, before it is recorded.
+  final num received;
 
   @override
   Widget build(BuildContext context) {
@@ -1922,7 +2004,8 @@ class _MoveInSummary extends StatelessWidget {
     final money = NumberFormat('#,###');
     final rent = num.tryParse('${unit['rent_amount']}') ?? 0;
     final deposit = num.tryParse('${unit['deposit_amount']}') ?? 0;
-    final total = (rentPaid ? 0 : rent) + (depositPaid ? 0 : deposit) + (extrasPaid ? 0 : _extrasTotal(extras));
+    final billed = rent + (depositPaid ? 0 : deposit) + _extrasTotal(extras);
+    final left = billed - received;
 
     Widget row(String label, String value, {bool strong = false}) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 3),
@@ -1958,14 +2041,16 @@ class _MoveInSummary extends StatelessWidget {
       ),
       child: Column(
         children: [
-          row('Unit ${unit['unit_number']} — first month rent',
-              rentPaid ? 'Paid' : 'KES ${money.format(rent)}'),
+          row('Unit ${unit['unit_number']} — first month rent', 'KES ${money.format(rent)}'),
           row('Security deposit', depositPaid ? 'Paid' : 'KES ${money.format(deposit)}'),
           for (final charge in extras)
-            row('${charge['name']}',
-                extrasPaid ? 'Paid' : 'KES ${money.format(num.tryParse('${charge['unit_price']}') ?? 0)}'),
+            row('${charge['name']}', 'KES ${money.format(num.tryParse('${charge['unit_price']}') ?? 0)}'),
+          if (received > 0) row('Received', '- KES ${money.format(received)}'),
           const Divider(height: 14),
-          row(total == 0 ? 'Nothing left to pay' : 'Left to pay', 'KES ${money.format(total)}', strong: true),
+          if (left < 0)
+            row('Kept for next bill', 'KES ${money.format(-left)}', strong: true)
+          else
+            row(left == 0 ? 'Nothing left to pay' : 'Left to pay', 'KES ${money.format(left)}', strong: true),
         ],
       ),
     );

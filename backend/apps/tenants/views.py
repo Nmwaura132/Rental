@@ -29,38 +29,14 @@ def _validate_managed_tenant(user, tenant):
     raise PermissionDenied("You cannot create tenancies for this tenant.")
 
 
-def _record_paid_on_entry(tenancy, invoice, landlord, *, rent_paid, extras_paid):
-    """What the landlord already took in hand, recorded as cash on the move-in
-    bill: the first month's rent, the fixed extras, or both.
-
-    WHY payments and not a bill without those lines: the tenant's history then
-    shows the money as received, which is what happened. No receipt SMS, like
-    adding a tenant: the landlord is setting up their records.
-    """
-    from decimal import Decimal
-
-    from django.db import transaction
-
-    from apps.payments.models import Payment
-    from apps.payments.services import apply_confirmed_payment
-
-    lines = invoice.line_items.exclude(charge_type__in=["rent", "deposit"])
-    extras = sum((line.amount for line in lines), Decimal("0"))
-    received = []
-    if rent_paid:
-        received.append(("rent", tenancy.rent_amount))
-    if extras_paid and extras > 0:
-        received.append(("extras", extras))
-    with transaction.atomic():
-        for what, amount in received:
-            apply_confirmed_payment(
-                invoice_id=invoice.pk,
-                method=Payment.Method.CASH,
-                amount=amount,
-                idempotency_key=f"move-in-{what}:{tenancy.pk}",
-                paid_at=timezone.now(),
-                recorded_by=landlord,
-            )
+def welcome_text(tenancy) -> str:
+    """A short hello for someone moving in. WHY no money in it: the bill and
+    the receipt each have their own text, and a welcome that opens with what
+    is owed is the kind tenants found off-putting."""
+    unit = tenancy.unit
+    return (f"Hi {tenancy.tenant.first_name}, welcome to {unit.property.name}, unit {unit.unit_number}! "
+            "We are glad to have you. If anything in the house needs attention, just let us know. "
+            "Karibu nyumbani!")
 
 
 class TenancyViewSet(viewsets.ModelViewSet):
@@ -109,8 +85,6 @@ class TenancyViewSet(viewsets.ModelViewSet):
         if user.is_caretaker and unit.property.caretaker_id != user.id:
             raise PermissionDenied("You cannot create tenancies for this unit.")
         _validate_managed_tenant(user, tenant)
-        rent_paid = serializer.validated_data.pop("rent_paid", False)
-        extras_paid = serializer.validated_data.pop("extras_paid", False)
         tenancy = serializer.save()
 
         # WHY the first invoice is raised here and not in the signal beside
@@ -125,9 +99,11 @@ class TenancyViewSet(viewsets.ModelViewSet):
         started = tenancy.start_date or timezone.localdate()
         moving_in = started >= timezone.localdate().replace(day=1)
         if tenancy.status == Tenancy.Status.ACTIVE and moving_in:
+            # Queued before the app records what they paid, so the welcome
+            # reaches them ahead of the receipt.
+            send_sms.delay(tenancy.tenant_id, welcome_text(tenancy))
             try:
-                invoice, _ = create_move_in_invoice(tenancy)
-                _record_paid_on_entry(tenancy, invoice, user, rent_paid=rent_paid, extras_paid=extras_paid)
+                create_move_in_invoice(tenancy)
             except Exception:
                 # The tenancy is saved and sound; failing the request would
                 # throw it away over a billing problem the landlord can fix by
@@ -135,8 +111,6 @@ class TenancyViewSet(viewsets.ModelViewSet):
                 logger.exception("Move-in invoice failed for tenancy %s", tenancy.pk)
 
     def perform_update(self, serializer):
-        serializer.validated_data.pop("rent_paid", None)
-        serializer.validated_data.pop("extras_paid", None)
         unit = serializer.validated_data.get("unit", serializer.instance.unit)
         tenant = serializer.validated_data.get("tenant", serializer.instance.tenant)
         user = self.request.user

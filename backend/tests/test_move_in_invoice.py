@@ -150,52 +150,37 @@ class TestEnteringSomeoneAlreadyLivingThere:
         assert Invoice.objects.filter(tenancy_id=response.data["id"]).exists()
 
 
-class TestRentAlreadyPaidOnMoveIn:
-    """The landlord took the first month's rent in hand before adding them."""
+class TestWelcomeOnMoveIn:
+    """Someone moving in is welcomed by text, with nothing about money in it."""
 
-    def _move_in(self, landlord, tenant, unit, **extra):
+    def _move_in(self, landlord, tenant, unit, monkeypatch):
         from rest_framework.test import APIClient
-
-        tenant.created_by = landlord
-        tenant.save(update_fields=["created_by"])
-        client = APIClient()
-        client.force_authenticate(user=landlord)
-        response = client.post(
-            "/api/v1/tenants/tenancies/",
-            {"tenant": tenant.id, "unit": unit.id, "start_date": str(date.today()),
-             "rent_amount": "15000.00", "deposit_amount": "15000.00", **extra},
-            format="json",
-        )
-        return Invoice.objects.get(tenancy_id=response.data["id"])
-
-    def test_the_rent_is_recorded_as_received(self, landlord, tenant, unit):
-        bill = self._move_in(landlord, tenant, unit, rent_paid=True)
-        assert bill.payments.get().amount == Decimal("15000.00")
-
-    def test_as_cash_the_landlord_entered(self, landlord, tenant, unit):
-        bill = self._move_in(landlord, tenant, unit, rent_paid=True)
-        payment = bill.payments.get()
-        assert (payment.method, payment.recorded_by_id) == ("cash", landlord.id)
-
-    def test_only_the_deposit_is_left_to_pay(self, landlord, tenant, unit):
-        bill = self._move_in(landlord, tenant, unit, rent_paid=True)
-        assert bill.balance == Decimal("15000.00")
-
-    def test_with_the_deposit_paid_too_nothing_is_owed(self, landlord, tenant, unit):
-        bill = self._move_in(landlord, tenant, unit, rent_paid=True, deposit_paid=True)
-        assert bill.balance == Decimal("0")
-
-    def test_no_sms_is_sent(self, landlord, tenant, unit, monkeypatch):
         from apps.notifications import tasks as notification_tasks
 
         sent = []
         monkeypatch.setattr(notification_tasks.send_sms, "delay", lambda *a, **k: sent.append(a))
-        self._move_in(landlord, tenant, unit, rent_paid=True)
-        assert sent == []
+        tenant.created_by = landlord
+        tenant.save(update_fields=["created_by"])
+        client = APIClient()
+        client.force_authenticate(user=landlord)
+        client.post(
+            "/api/v1/tenants/tenancies/",
+            {"tenant": tenant.id, "unit": unit.id, "start_date": str(date.today()),
+             "rent_amount": "15000.00", "deposit_amount": "15000.00"},
+            format="json",
+        )
+        return sent
 
-    def test_without_it_the_rent_is_owed(self, landlord, tenant, unit):
-        bill = self._move_in(landlord, tenant, unit)
-        assert not bill.payments.exists()
+    def test_one_text_is_sent_to_the_tenant(self, landlord, tenant, unit, monkeypatch):
+        assert [to for to, _ in self._move_in(landlord, tenant, unit, monkeypatch)] == [tenant.id]
+
+    def test_it_welcomes_them_to_their_unit(self, landlord, tenant, unit, monkeypatch):
+        (_, message), = self._move_in(landlord, tenant, unit, monkeypatch)
+        assert f"welcome to {unit.property.name}, unit {unit.unit_number}" in message
+
+    def test_it_says_nothing_about_money(self, landlord, tenant, unit, monkeypatch):
+        (_, message), = self._move_in(landlord, tenant, unit, monkeypatch)
+        assert "KES" not in message
 
 
 class TestExtrasOnMoveIn:
@@ -244,19 +229,3 @@ class TestExtrasOnMoveIn:
     def test_metered_water_is_left_for_a_later_bill(self, landlord, tenant, unit, service, water):
         bill = self._move_in(landlord, tenant, unit)
         assert not bill.line_items.filter(charge_type="water").exists()
-
-    def test_marked_paid_they_are_recorded_as_received(self, landlord, tenant, unit, service):
-        bill = self._move_in(landlord, tenant, unit, extras_paid=True)
-        assert bill.payments.get().amount == Decimal("500.00")
-
-    def test_only_the_rent_is_then_left(self, landlord, tenant, unit, service):
-        bill = self._move_in(landlord, tenant, unit, extras_paid=True)
-        assert bill.balance == Decimal("15000.00")
-
-    def test_rent_and_extras_both_paid_leaves_nothing(self, landlord, tenant, unit, service):
-        bill = self._move_in(landlord, tenant, unit, rent_paid=True, extras_paid=True)
-        assert bill.balance == Decimal("0")
-
-    def test_extras_paid_with_no_extras_does_nothing(self, landlord, tenant, unit):
-        bill = self._move_in(landlord, tenant, unit, extras_paid=True)
-        assert not bill.payments.exists()
