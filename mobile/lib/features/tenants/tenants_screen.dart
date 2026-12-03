@@ -16,6 +16,7 @@ import '../../core/utils/phone.dart';
 import '../../core/widgets/kasa_layout.dart';
 import '../../core/widgets/kasa_primitives.dart';
 import '../../shared/widgets/shimmer_loading.dart';
+import '../payments/record_payment_post.dart';
 import 'deposit_settlement_screen.dart';
 import 'tenant_removal.dart';
 import '../../core/utils/text.dart';
@@ -851,18 +852,18 @@ class _MoveInPayment {
   }
 
   /// Null when recorded or there was nothing to record; otherwise why not.
-  Future<String?> record(Dio dio, int tenancyId) async {
+  Future<String?> record(BuildContext context, Dio dio, int tenancyId) async {
     if (entered <= 0) return null;
     final code = reference.text.trim().toUpperCase();
     try {
-      await dio.post('/api/v1/payments/record/', data: {
+      final outcome = await postPayment(context, dio, {
         'tenancy': tenancyId,
         'method': method,
         'amount': entered,
         if (method == 'mpesa') 'mpesa_receipt_number': code,
         if (method == 'bank') 'bank_reference': code,
       });
-      return null;
+      return outcome == PaymentOutcome.cancelled ? 'you cancelled it.' : null;
     } catch (e) {
       return apiError(e);
     }
@@ -1071,7 +1072,8 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
       return null;
     }
     if (_alreadyLiving) return 'Tenant added. Their bills start with next month.';
-    final error = await _payment.record(dio, tenancyId);
+    if (!mounted) return null;
+    final error = await _payment.record(context, dio, tenancyId);
     return _addedMessage(paymentError: error, paid: _payment.entered > 0);
   }
 
@@ -1691,8 +1693,9 @@ class _AddTenancyDialogState extends ConsumerState<_AddTenancyDialog> {
         'deposit_paid': _depositPaid,
         'notes': _notesCtrl.text.trim(),
       });
+      if (!mounted) return;
       final paymentError =
-          _alreadyLiving ? null : await _payment.record(dio, res.data['id'] as int);
+          _alreadyLiving ? null : await _payment.record(context, dio, res.data['id'] as int);
       widget.onDone();
       if (mounted) {
         final messenger = ScaffoldMessenger.of(context);

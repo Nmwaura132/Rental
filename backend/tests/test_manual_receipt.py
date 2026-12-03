@@ -158,11 +158,13 @@ class TestOneTransferOverSeveralBills:
         ]
 
     def test_anything_over_is_kept_as_credit(self, landlord, invoice, texts):
-        _mpesa(landlord, invoice, str(invoice.amount_due + 700))
+        _record(landlord, invoice, str(invoice.amount_due + 700), method="mpesa",
+                mpesa_receipt_number="SIR4K7X2QP", keep_extra=True)
         assert TenancyCredit.objects.get().amount == Decimal("700")
 
     def test_the_receipt_says_what_was_kept(self, landlord, invoice, texts):
-        _mpesa(landlord, invoice, str(invoice.amount_due + 700))
+        _record(landlord, invoice, str(invoice.amount_due + 700), method="mpesa",
+                mpesa_receipt_number="SIR4K7X2QP", keep_extra=True)
         assert texts[0][1].endswith("Kept for next bill: KES 700")
 
     def test_cash_over_the_balance_is_still_refused(self, landlord, invoice, texts):

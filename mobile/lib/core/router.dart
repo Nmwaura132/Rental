@@ -19,6 +19,7 @@ import '../features/payments/reports_screen.dart';
 import '../features/payments/statement_screen.dart';
 import '../features/payments/tax_screen.dart';
 import '../features/notifications/notifications_screen.dart';
+import '../features/notifications/sent_messages_screen.dart';
 import '../features/tenants/tenants_screen.dart';
 import '../features/maintenance/maintenance_screen.dart';
 import '../features/more/more_screen.dart';
@@ -72,7 +73,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         // /tax is the landlord's own KRA liability; the API refuses it for
         // anyone else, so routing a tenant there would only show them a 403.
         const tenantRestricted = [
-          '/properties', '/tenants', '/reports', '/statement', '/tax', '/readings', '/payment-methods', '/message-tenants',
+          '/properties', '/tenants', '/reports', '/statement', '/tax', '/readings', '/payment-methods', '/message-tenants', '/sent-messages',
         ];
         if (role == 'tenant' &&
             tenantRestricted.any(
@@ -99,6 +100,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(path: '/signup', builder: (_, __) => const SignupScreen()),
       GoRoute(path: '/payment-methods', builder: (_, __) => const PaymentMethodsScreen()),
       GoRoute(path: '/message-tenants', builder: (_, __) => const MessageTenantsScreen()),
+      GoRoute(path: '/sent-messages', builder: (_, __) => const SentMessagesScreen()),
         
       StatefulShellRoute.indexedStack(
         builder: (context, state, navigationShell) => MainShell(navigationShell: navigationShell),

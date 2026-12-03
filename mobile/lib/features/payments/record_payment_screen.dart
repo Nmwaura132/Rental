@@ -10,6 +10,7 @@ import '../../core/utils/api_error.dart';
 import '../../core/utils/currency.dart';
 import '../../core/widgets/kasa_layout.dart';
 import '../../core/widgets/kasa_primitives.dart';
+import 'record_payment_post.dart';
 
 // Pesalink first: it is how tenants who pay by bank usually send rent.
 const _kenyanBanks = [
@@ -110,7 +111,7 @@ class _RecordPaymentScreenState extends ConsumerState<RecordPaymentScreen> {
     setState(() => _busy = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await ref.read(dioProvider).post(_path, data: {
+      final data = {
         if (widget.bill != null) 'invoice': widget.bill!['id'],
         if (_ahead) 'tenancy': widget.tenancy!['id'],
         'method': _method,
@@ -122,7 +123,14 @@ class _RecordPaymentScreenState extends ConsumerState<RecordPaymentScreen> {
           'bank_reference': reference,
           if (_bankBranch.text.trim().isNotEmpty) 'bank_branch': _bankBranch.text.trim(),
         },
-      });
+      };
+      final dio = ref.read(dioProvider);
+      if (_fixing) {
+        await dio.post(_path, data: data);
+      } else if (await postPayment(context, dio, data) == PaymentOutcome.cancelled) {
+        if (mounted) setState(() => _busy = false);
+        return;
+      }
       widget.onDone();
       if (mounted) Navigator.pop(context);
       messenger.showSnackBar(SnackBar(

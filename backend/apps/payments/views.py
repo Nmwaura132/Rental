@@ -20,6 +20,7 @@ from .models import Invoice, Payment, MpesaSTKRequest, PaymentAccount
 from .serializers import InvoiceSerializer, PaymentAccountSerializer, PaymentSerializer
 from .mpesa import make_idempotency_key
 from .services import (
+    _OPEN_STATUSES,
     apply_confirmed_payment,
     allocate_payment,
     apply_credit,
@@ -210,7 +211,8 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         Manually record a payment the landlord has confirmed — landlords only.
         Body: { invoice or tenancy, method, amount } plus mpesa_receipt_number
         for M-Pesa, or bank_reference (and optionally bank_name, bank_account,
-        bank_branch) for a bank or Pesalink transfer.
+        bank_branch) for a bank or Pesalink transfer. keep_extra: true to keep
+        money beyond what is owed as credit; without it that is refused.
 
         WHY M-Pesa here: behind a paybill with no notifications, a tenant's
         M-Pesa payment only reaches Kasa by the landlord checking their
@@ -271,6 +273,9 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                     Payment.Method.BANK: f"bank:{reference}",
                     Payment.Method.CASH: f"cash:{uuid.uuid4().hex}",
                 }[method]
+                refused = _extra_not_confirmed(tenancy, amount, request.data.get("keep_extra"))
+                if refused:
+                    return refused
                 parts, credit, created = allocate_payment(
                     tenancy=tenancy,
                     amount=amount,
@@ -289,6 +294,9 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                         {"error": "This bill is closed. Open a bill that is still owed."},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
+                refused = _extra_not_confirmed(invoice.tenancy, amount, request.data.get("keep_extra"))
+                if refused:
+                    return refused
                 parts, credit, created = allocate_payment(
                     tenancy=invoice.tenancy,
                     amount=amount,
@@ -432,6 +440,35 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         payment.etims_receipt_number = number
         payment.save(update_fields=["etims_receipt_number"])
         return Response(PaymentSerializer(payment).data)
+
+
+def _extra_not_confirmed(tenancy, amount, keep_extra):
+    """Refuse money beyond what the tenant owes unless the landlord has said
+    to keep the extra as credit, with the figures the app needs to ask them.
+
+    WHY: the extra is taken off the next bill and the receipt tells the tenant
+    so, which they can hold the landlord to. Kept without a second look, a
+    deposit both marked "already paid" and included in the amount was counted
+    twice and promised back to two tenants as credit.
+    """
+    if keep_extra is True:
+        return None
+    bills = Invoice.objects.filter(tenancy=tenancy, status__in=_OPEN_STATUSES)
+    owed = sum((bill.balance for bill in bills), Decimal("0"))
+    extra = amount - owed
+    if extra <= 0:
+        return None
+    message = f"KES {amount:,.0f} is KES {extra:,.0f} more than they owe (KES {owed:,.0f})."
+    deposit = tenancy.deposit_amount or Decimal("0")
+    if tenancy.deposit_paid and deposit > 0 and extra >= deposit:
+        message += (f" Their deposit of KES {deposit:,.0f} is already marked as paid, "
+                    "so it may be counted twice.")
+    else:
+        message += " The extra would be kept as credit for their next bill."
+    return Response(
+        {"error": message, "code": "extra_not_confirmed", "owed": str(owed), "extra": str(extra)},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
 
 
 def _mpesa_code_error(code, exclude_pk=None, exclude_credit_pk=None):

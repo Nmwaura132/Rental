@@ -42,6 +42,13 @@ class MoreScreen extends ConsumerWidget {
               subtitle: 'An SMS to everyone, a building or one tenant',
               onTap: () => context.push('/message-tenants'),
             ),
+          if (role == 'landlord')
+            _Row(
+              icon: Icons.history_rounded,
+              title: 'Messages sent',
+              subtitle: 'Every text your tenants got, word for word',
+              onTap: () => context.push('/sent-messages'),
+            ),
         ]),
         _Group('Finance', [
           _Row(

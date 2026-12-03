@@ -40,7 +40,7 @@ def _ahead(landlord, tenancy, amount="25500", method="bank", **extra):
     fields = {"bank_name": "Pesalink", "bank_reference": "PL123ABC"} if method == "bank" else {}
     return _api(landlord).post(
         "/api/v1/payments/record/",
-        {"tenancy": tenancy.id, "method": method, "amount": amount, **fields, **extra},
+        {"tenancy": tenancy.id, "method": method, "amount": amount, "keep_extra": True, **fields, **extra},
         format="json",
     )
 
@@ -112,6 +112,43 @@ class TestPayingAhead:
         _next_bill(tenancy)
         apply_credit(tenancy)
         assert Payment.objects.get(invoice__tenancy=tenancy).bank_reference == "PL123ABC"
+
+
+@pytest.mark.django_db
+class TestMoreThanIsOwed:
+    """Extra money is only kept as credit once the landlord confirms it."""
+
+    def test_it_is_refused_without_confirming(self, landlord, invoice, texts):
+        assert _ahead(landlord, invoice.tenancy, amount="99000", keep_extra=None).status_code == 400
+
+    def test_nothing_is_recorded_when_refused(self, landlord, invoice, texts):
+        _ahead(landlord, invoice.tenancy, amount="99000", keep_extra=None)
+        assert not Payment.objects.filter(invoice=invoice).exists()
+
+    def test_no_receipt_is_sent_when_refused(self, landlord, invoice, texts):
+        _ahead(landlord, invoice.tenancy, amount="99000", keep_extra=None)
+        assert texts == []
+
+    def test_the_refusal_says_how_much_is_extra(self, landlord, invoice, texts):
+        res = _ahead(landlord, invoice.tenancy, amount="99000", keep_extra=None)
+        assert Decimal(res.data["extra"]) == Decimal("99000") - invoice.amount_due
+
+    def test_it_warns_when_the_extra_is_a_deposit_already_marked_paid(self, landlord, invoice, texts):
+        tenancy = invoice.tenancy
+        type(tenancy).objects.filter(pk=tenancy.pk).update(deposit_paid=True, deposit_amount=Decimal("23500"))
+        amount = invoice.amount_due + Decimal("23500")
+        res = _ahead(landlord, tenancy, amount=str(amount), keep_extra=None)
+        assert "deposit of KES 23,500 is already marked as paid" in res.data["error"]
+
+    def test_an_mpesa_payment_on_a_bill_is_refused_too(self, landlord, invoice, texts):
+        res = _api(landlord).post("/api/v1/payments/record/", {
+            "invoice": invoice.id, "method": "mpesa", "amount": "99000", "mpesa_receipt_number": "UL3IQ4PU02",
+        }, format="json")
+        assert res.data["code"] == "extra_not_confirmed"
+
+    def test_the_exact_amount_needs_no_confirming(self, landlord, invoice, texts):
+        res = _ahead(landlord, invoice.tenancy, amount=str(invoice.amount_due), keep_extra=None)
+        assert res.status_code == 201
 
 
 @pytest.mark.django_db

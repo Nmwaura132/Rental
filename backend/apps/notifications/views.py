@@ -1,12 +1,14 @@
+from django.db.models import Exists, OuterRef, Subquery
 from django.utils import timezone
 from rest_framework import generics, permissions, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.permissions import IsLandlord
 
 from .models import Notification
-from .serializers import NotificationSerializer
+from .serializers import NotificationSerializer, SentMessageSerializer
 
 
 class NotificationListView(generics.ListAPIView):
@@ -16,6 +18,43 @@ class NotificationListView(generics.ListAPIView):
 
     def get_queryset(self):
         return Notification.objects.filter(recipient=self.request.user)
+
+
+class SentMessagesView(generics.ListAPIView):
+    """Every text sent to the landlord's tenants, newest first — landlords only.
+
+    ?tenancy=<id> narrows it to one tenant. WHY only messages from after the
+    tenancy was opened: a tenant may have rented from another landlord on Kasa
+    before, and those texts are not this landlord's to read.
+    """
+
+    serializer_class = SentMessageSerializer
+    permission_classes = [IsLandlord]
+    queryset = Notification.objects.none()  # for drf-spectacular schema introspection
+
+    def get_queryset(self):
+        from apps.tenants.models import Tenancy
+
+        tenancies = Tenancy.objects.filter(
+            tenant=OuterRef("recipient"),
+            unit__property__owner=self.request.user,
+            created_at__lte=OuterRef("created_at"),
+        )
+        tenancy_id = self.request.query_params.get("tenancy")
+        if tenancy_id:
+            if not str(tenancy_id).isdigit():
+                raise ValidationError({"error": "tenancy must be a number."})
+            tenancies = tenancies.filter(pk=tenancy_id)
+        latest = tenancies.order_by("-created_at")
+        return (
+            Notification.objects.filter(Exists(tenancies))
+            .annotate(
+                unit_number=Subquery(latest.values("unit__unit_number")[:1]),
+                property_name=Subquery(latest.values("unit__property__name")[:1]),
+            )
+            .select_related("recipient")
+            .order_by("-created_at", "-id")
+        )
 
 
 class UnreadCountView(APIView):
