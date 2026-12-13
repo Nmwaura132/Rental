@@ -1,4 +1,5 @@
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+from django.core.validators import RegexValidator
 from django.db import models
 from django.utils import timezone
 
@@ -55,6 +56,12 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     # Kenya-specific identity fields
     national_id = models.CharField(max_length=20, blank=True, null=True, unique=True)
+    # WHY separate from national_id: tenants from outside Kenya have no
+    # Kenyan ID, and a passport number in the ID column would read as one.
+    passport_number = models.CharField(
+        max_length=12, blank=True, null=True, unique=True,
+        validators=[RegexValidator(r"^[A-Z0-9]{6,12}$", "A passport number is 6 to 12 letters and digits.")],
+    )
     # WHY validated: eRITS files the landlord's monthly return against this
     # PIN, so a typo misfiles their rent under a stranger's name.
     kra_pin = models.CharField(

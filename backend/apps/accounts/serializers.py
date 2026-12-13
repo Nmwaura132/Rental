@@ -18,10 +18,18 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             "phone_number", "email", "first_name", "last_name",
-            "role", "national_id", "kra_pin",
+            "role", "national_id", "passport_number", "kra_pin",
             "occupation", "next_of_kin_name", "next_of_kin_phone",
             "password", "password_confirm",
         ]
+
+    def to_internal_value(self, data):
+        # WHY before validation: passports are read off the page as
+        # "ak 123 4567"; the stored form is "AK1234567".
+        if hasattr(data, "copy") and data.get("passport_number"):
+            data = data.copy()
+            data["passport_number"] = "".join(str(data["passport_number"]).split()).upper()
+        return super().to_internal_value(data)
 
     def validate(self, attrs):
         if attrs.get("password") and attrs.get("password") != attrs.get("password_confirm"):
@@ -73,7 +81,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             "id", "phone_number", "email", "first_name", "last_name",
-            "role", "national_id", "kra_pin", "is_verified", "date_joined",
+            "role", "national_id", "passport_number", "kra_pin", "is_verified", "date_joined",
             "id_front_photo_url", "id_back_photo_url",
         ]
         read_only_fields = ["id", "phone_number", "role", "is_verified", "date_joined"]

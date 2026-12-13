@@ -109,6 +109,18 @@ class TestWhoSeesIdentityFields:
         property_.save(update_fields=["caretaker"])
         assert "national_id" not in _get(caretaker, occupied).data["tenant"]
 
+    def test_a_caretaker_does_not_see_the_passport_number(
+        self, caretaker, occupied, property_
+    ):
+        property_.caretaker = caretaker
+        property_.save(update_fields=["caretaker"])
+        assert "passport_number" not in _get(caretaker, occupied).data["tenant"]
+
+    def test_the_landlord_sees_the_passport_number(self, landlord, occupied, tenant):
+        tenant.passport_number = "AK1234567"
+        tenant.save(update_fields=["passport_number"])
+        assert _get(landlord, occupied).data["tenant"]["passport_number"] == "AK1234567"
+
     def test_a_caretaker_can_still_see_who_lives_there(
         self, caretaker, occupied, property_
     ):

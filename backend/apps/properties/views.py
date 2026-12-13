@@ -344,7 +344,8 @@ class UnitViewSet(viewsets.ModelViewSet):
             "next_of_kin_name": tenant.next_of_kin_name,
             "next_of_kin_phone": tenant.next_of_kin_phone,
             **(
-                {"kra_pin": tenant.kra_pin, "national_id": tenant.national_id}
+                {"kra_pin": tenant.kra_pin, "national_id": tenant.national_id,
+                 "passport_number": tenant.passport_number}
                 if is_owner
                 else {}
             ),

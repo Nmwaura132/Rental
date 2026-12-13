@@ -465,6 +465,8 @@ class _OccupiedBody extends ConsumerWidget {
         ),
       if (isLandlord && field('national_id').isNotEmpty)
         KasaKeyValue('ID', _value(context, field('national_id'))),
+      if (isLandlord && field('passport_number').isNotEmpty)
+        KasaKeyValue('Passport', _value(context, field('passport_number'))),
       if (field('next_of_kin_name').isNotEmpty)
         KasaKeyValue(
           'Next of kin',

@@ -972,6 +972,8 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
   String? _occupationType;
   XFile? _idFrontPhoto;
   XFile? _idBackPhoto;
+  // Tenants from outside Kenya have a passport, not a national ID.
+  bool _hasPassport = false;
   final _picker = ImagePicker();
 
   // Set only when the landlord started from a vacant unit, in which case this
@@ -1099,7 +1101,8 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
         'last_name': _lastCtrl.text.trim(),
         'phone_number': _normalizePhone(_phoneCtrl.text.trim()),
         'role': 'tenant',
-        if (_idCtrl.text.trim().isNotEmpty) 'national_id': _idCtrl.text.trim(),
+        if (_idCtrl.text.trim().isNotEmpty)
+          _hasPassport ? 'passport_number' : 'national_id': _idCtrl.text.trim(),
         if (normalizeKraPin(_kraCtrl.text) != null)
           'kra_pin': normalizeKraPin(_kraCtrl.text),
         if (occupation != null) 'occupation': occupation,
@@ -1280,15 +1283,39 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
 
                   // ── Identity ───────────────────────────────────
                   _sectionLabel('Identity'),
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(value: false, label: Text('National ID')),
+                      ButtonSegment(value: true, label: Text('Passport')),
+                    ],
+                    selected: {_hasPassport},
+                    onSelectionChanged: (s) => setState(() {
+                      _hasPassport = s.first;
+                      _idCtrl.clear();
+                      _idBackPhoto = null;
+                    }),
+                  ),
+                  const SizedBox(height: 12),
                   TextFormField(
+                    key: ValueKey(_hasPassport),
                     controller: _idCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'National ID Number',
-                      hintText: 'e.g. 12345678',
-                      prefixIcon: Icon(Icons.badge_outlined),
+                    decoration: InputDecoration(
+                      labelText: _hasPassport ? 'Passport Number' : 'National ID Number',
+                      hintText: _hasPassport ? 'e.g. AK1234567' : 'e.g. 12345678',
+                      prefixIcon: const Icon(Icons.badge_outlined),
                       isDense: true,
                     ),
-                    keyboardType: TextInputType.number,
+                    keyboardType: _hasPassport ? TextInputType.text : TextInputType.number,
+                    textCapitalization:
+                        _hasPassport ? TextCapitalization.characters : TextCapitalization.none,
+                    inputFormatters: _hasPassport ? const [UpperCaseTextFormatter()] : null,
+                    validator: (v) {
+                      final value = (v ?? '').replaceAll(' ', '');
+                      if (!_hasPassport || value.isEmpty) return null;
+                      return RegExp(r'^[A-Z0-9]{6,12}$').hasMatch(value)
+                          ? null
+                          : 'Use the 6 to 12 letters and digits on the passport';
+                    },
                   ),
                   const SizedBox(height: 12),
 
@@ -1314,17 +1341,20 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
                     children: [
                       Expanded(
                           child: _IdPhotoTile(
-                        label: 'ID Front',
+                        label: _hasPassport ? 'Passport photo page' : 'ID Front',
                         file: _idFrontPhoto,
                         onTap: () => _pickId('front'),
                       )),
-                      const SizedBox(width: 10),
-                      Expanded(
-                          child: _IdPhotoTile(
-                        label: 'ID Back',
-                        file: _idBackPhoto,
-                        onTap: () => _pickId('back'),
-                      )),
+                      // A passport's details are all on its photo page.
+                      if (!_hasPassport) ...[
+                        const SizedBox(width: 10),
+                        Expanded(
+                            child: _IdPhotoTile(
+                          label: 'ID Back',
+                          file: _idBackPhoto,
+                          onTap: () => _pickId('back'),
+                        )),
+                      ],
                     ],
                   ),
 
