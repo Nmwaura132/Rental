@@ -42,6 +42,11 @@ class User(AbstractBaseUser, PermissionsMixin):
         validators=[validate_phone],
         help_text="E.164 format (e.g. +254712345678)"
     )
+    # Another number the person wants their texts on as well. Sign-in codes
+    # never go here: whoever holds this phone must not be able to sign in.
+    second_phone_number = models.CharField(
+        max_length=15, blank=True, null=True, validators=[validate_phone],
+    )
     email = models.EmailField(blank=True, null=True, unique=True)
     first_name = models.CharField(max_length=60)
     last_name = models.CharField(max_length=60)
@@ -104,6 +109,8 @@ class User(AbstractBaseUser, PermissionsMixin):
         # Always normalize before saving to the DB
         if self.phone_number:
             self.phone_number = normalize_phone(self.phone_number)
+        if self.second_phone_number:
+            self.second_phone_number = normalize_phone(self.second_phone_number)
         if self.next_of_kin_phone:
             self.next_of_kin_phone = normalize_phone(self.next_of_kin_phone)
         # Same reason as the phones: a PIN stored as typed ("a012345678z")

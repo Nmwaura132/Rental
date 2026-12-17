@@ -453,6 +453,8 @@ class _OccupiedBody extends ConsumerWidget {
     String field(String key) => '${tenant[key] ?? ''}'.trim();
 
     final rows = <Widget>[
+      if (field('second_phone_number').isNotEmpty)
+        KasaKeyValue('Second phone', _value(context, field('second_phone_number'))),
       if (field('occupation').isNotEmpty)
         KasaKeyValue('Work', _value(context, field('occupation'))),
       if (isLandlord && tenant.containsKey('kra_pin'))

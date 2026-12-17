@@ -256,11 +256,12 @@ class PasswordResetRequestView(APIView):
         from apps.notifications.tasks import send_sms
         if closed_to(user):
             cache.delete(cache_key)
-            send_sms.delay(user.id, APP_CLOSED_SMS)
+            send_sms.delay(user.id, APP_CLOSED_SMS, phone_number=user.phone_number)
             return Response({"message": "If that number is registered, an OTP has been sent."})
         send_sms.delay(
             user.id,
             f"Your Kasa password reset code is {otp}. Valid for 5 minutes. Do not share it.",
+            phone_number=user.phone_number,
         )
 
         return Response({"message": "If that number is registered, an OTP has been sent."})
@@ -477,6 +478,7 @@ class SignupCodeView(APIView):
                 existing.id,
                 APP_CLOSED_SMS if closed_to(existing)
                 else "This number already has a Kasa account. Open Kasa and sign in with a code instead.",
+                phone_number=existing.phone_number,
             )
             return Response({"message": SIGNUP_CODE_SENT})
 
@@ -580,10 +582,14 @@ class LoginCodeView(APIView):
             # Told by SMS rather than in this reply, which stays the same for
             # every number so it cannot reveal who is a tenant.
             if _may_text("login", phone_number):
-                send_sms.delay(user.id, APP_CLOSED_SMS)
+                send_sms.delay(user.id, APP_CLOSED_SMS, phone_number=user.phone_number)
         elif user and _may_text("login", phone_number):
             code = _issue_code("login", phone_number)
-            send_sms.delay(user.id, f"Your Kasa sign-in code is {code}. Valid for 5 minutes. Do not share it.")
+            send_sms.delay(
+                user.id,
+                f"Your Kasa sign-in code is {code}. Valid for 5 minutes. Do not share it.",
+                phone_number=user.phone_number,
+            )
         return Response({"message": LOGIN_CODE_SENT})
 
 

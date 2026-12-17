@@ -1,6 +1,6 @@
 name: rental_manager
 description: Kenya Rental Management System — mobile app
-version: 1.0.15+16
+version: 1.0.16+17
 
 environment:
   sdk: ">=3.3.0 <4.0.0"

@@ -57,6 +57,9 @@ def send_sms(self, recipient_id, message, phone_number=None):
 
     recipient_id may be None with a phone_number, for someone who has no
     account yet (a sign-up code); nothing is recorded against a user then.
+
+    Without a phone_number it goes to every number the person has given. Pass
+    one to reach that number only, as sign-in codes must.
     """
     from .models import Notification
     from django.contrib.auth import get_user_model
@@ -65,6 +68,13 @@ def send_sms(self, recipient_id, message, phone_number=None):
     user = User.objects.get(id=recipient_id) if recipient_id is not None else None
     phone = phone_number or user.phone_number
 
+    # Queued as its own send so one number failing never holds back or repeats
+    # the other; on the first try only, since a retry runs this line again.
+    if phone_number is None and self.request.retries == 0:
+        second = user.second_phone_number
+        if second and second != phone:
+            send_sms.delay(recipient_id, message, phone_number=second)
+
     def record(success, error=""):
         if user is None:
             return
@@ -72,6 +82,7 @@ def send_sms(self, recipient_id, message, phone_number=None):
             recipient=user,
             channel=Notification.Channel.SMS,
             message=message,
+            sent_to=phone,
             status=Notification.Status.SENT if success else Notification.Status.FAILED,
             sent_at=timezone.now() if success else None,
             error=error,

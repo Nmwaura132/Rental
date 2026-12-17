@@ -150,7 +150,11 @@ class _MessageCard extends StatelessWidget {
             Text(label, style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.w600)),
           ]),
           if (when != null)
-            Text(DateFormat('d MMM yyyy, HH:mm').format(when),
+            Text(
+                [
+                  DateFormat('d MMM yyyy, HH:mm').format(when),
+                  if ('${message['sent_to'] ?? ''}'.isNotEmpty) 'to ${message['sent_to']}',
+                ].join(' · '),
                 style: TextStyle(fontSize: 12, color: cs.kasaTextSub)),
           const SizedBox(height: 8),
           SelectableText('${message['message']}'),

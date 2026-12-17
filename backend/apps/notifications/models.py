@@ -21,6 +21,8 @@ class Notification(models.Model):
     channel = models.CharField(max_length=10, choices=Channel.choices)
     subject = models.CharField(max_length=120, blank=True)
     message = models.TextField()
+    # The number it went to: someone with two numbers gets each text twice.
+    sent_to = models.CharField(max_length=15, blank=True)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING, db_index=True)
     error = models.TextField(blank=True)
     sent_at = models.DateTimeField(null=True, blank=True)

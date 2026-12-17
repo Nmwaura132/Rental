@@ -17,7 +17,7 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = [
-            "phone_number", "email", "first_name", "last_name",
+            "phone_number", "second_phone_number", "email", "first_name", "last_name",
             "role", "national_id", "passport_number", "kra_pin",
             "occupation", "next_of_kin_name", "next_of_kin_phone",
             "password", "password_confirm",

@@ -963,6 +963,7 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
   final _firstCtrl = TextEditingController();
   final _lastCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
+  final _secondPhoneCtrl = TextEditingController();
   final _idCtrl = TextEditingController();
   final _kraCtrl = TextEditingController();
   final _occupationCtrl = TextEditingController();
@@ -1024,6 +1025,7 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
     _firstCtrl.dispose();
     _lastCtrl.dispose();
     _phoneCtrl.dispose();
+    _secondPhoneCtrl.dispose();
     _idCtrl.dispose();
     _kraCtrl.dispose();
     _occupationCtrl.dispose();
@@ -1100,6 +1102,8 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
         'first_name': _firstCtrl.text.trim(),
         'last_name': _lastCtrl.text.trim(),
         'phone_number': _normalizePhone(_phoneCtrl.text.trim()),
+        if (_secondPhoneCtrl.text.trim().isNotEmpty)
+          'second_phone_number': _normalizePhone(_secondPhoneCtrl.text.trim()),
         'role': 'tenant',
         if (_idCtrl.text.trim().isNotEmpty)
           _hasPassport ? 'passport_number' : 'national_id': _idCtrl.text.trim(),
@@ -1279,6 +1283,24 @@ class _AddTenantFormState extends ConsumerState<_AddTenantForm> {
                       LengthLimitingTextInputFormatter(12),
                     ],
                     validator: validateKenyanPhone,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _secondPhoneCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Second phone number',
+                      helperText: 'Optional. Gets a copy of every bill, receipt and reminder.',
+                      helperMaxLines: 2,
+                      prefixIcon: Icon(Icons.phone_outlined),
+                      prefixText: '+254 ',
+                      isDense: true,
+                    ),
+                    keyboardType: TextInputType.phone,
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                      LengthLimitingTextInputFormatter(12),
+                    ],
+                    validator: (v) => (v ?? '').trim().isEmpty ? null : validateKenyanPhone(v),
                   ),
 
                   // ── Identity ───────────────────────────────────

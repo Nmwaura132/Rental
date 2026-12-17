@@ -30,6 +30,6 @@ class SentMessageSerializer(serializers.ModelSerializer):
         model = Notification
         fields = [
             "id", "channel", "message", "status", "sent_at", "created_at",
-            "tenant_name", "unit_number", "property_name",
+            "tenant_name", "unit_number", "property_name", "sent_to",
         ]
         read_only_fields = fields

@@ -340,6 +340,7 @@ class UnitViewSet(viewsets.ModelViewSet):
             "id": tenant.id,
             "name": f"{tenant.first_name} {tenant.last_name}".strip(),
             "phone_number": tenant.phone_number,
+            "second_phone_number": tenant.second_phone_number,
             "occupation": tenant.occupation,
             "next_of_kin_name": tenant.next_of_kin_name,
             "next_of_kin_phone": tenant.next_of_kin_phone,
